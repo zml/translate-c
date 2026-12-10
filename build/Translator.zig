@@ -76,6 +76,8 @@ pub const Options = struct {
     strict_flex_arrays: ?enum { @"0", @"1", @"2", @"3" } = null,
     /// Override `char` signedness both in the C frontend and in translate-c.
     char_signedness: ?std.builtin.Signedness = .unsigned,
+    /// Compiler emulation mode passed to Aro (`--emulate=clang|gcc|msvc`).
+    emulate: ?enum { clang, gcc, msvc } = null,
     libc_file: ?std.Build.LazyPath = null,
     /// Extra arguments passed to Aro
     extra_args: []const []const u8 = &.{},
@@ -159,6 +161,9 @@ pub fn initInner(
     run.addArg("--");
     if (options.char_signedness) |signedness| {
         addFlag(run, "unsigned-char", signedness == .unsigned);
+    }
+    if (options.emulate) |emulate| {
+        run.addArg(b.fmt("--emulate={s}", .{@tagName(emulate)}));
     }
 
     run.addArgs(options.extra_args);
