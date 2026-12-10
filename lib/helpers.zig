@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 
 pub const zeroes = std.mem.zeroes;
@@ -424,4 +425,157 @@ pub inline fn ULL_SUFFIX(comptime n: comptime_int) @TypeOf(promoteIntLiteral(c_u
 
 pub fn WL_CONTAINER_OF(ptr: anytype, sample: anytype, comptime member: []const u8) @TypeOf(sample) {
     return @fieldParentPtr(member, ptr);
+}
+
+/// Converts a `bitpack struct(u{8*N})` value into its target-endian `[N]u8` byte array.
+/// Unlike direct `@bitCast` to `[N]u8`, this preserves target endianness on big-endian targets.
+pub inline fn bitfieldBytes(comptime N: usize, bp: anytype) [N]u8 {
+    return bitfieldBytesEndian(N, bp, builtin.cpu.arch.endian());
+}
+
+pub inline fn bitfieldBytesEndian(
+    comptime N: usize,
+    bp: anytype,
+    comptime endian: std.builtin.Endian,
+) [N]u8 {
+    comptime {
+        if (N == 0) @compileError("bitfield byte count must be non-zero");
+        if (N > @divFloor(std.math.maxInt(u16), 8)) @compileError("bitfield exceeds u65535");
+        if (@bitSizeOf(@TypeOf(bp)) != N * 8) @compileError("bitpack size mismatch");
+    }
+    const Int = @Int(.unsigned, N * 8);
+    var buf: [N]u8 = undefined;
+    std.mem.writeInt(Int, &buf, @bitCast(bp), endian);
+    return buf;
+}
+
+/// Reads a C bitfield at `bit_offset` (LSB-first on little-endian, MSB-first on big-endian)
+/// of width `bit_width` from `bytes` (`[N]u8`, `*const [N]u8`, `*volatile [N]u8`, etc.)
+/// and widens it to `RetType`.
+pub inline fn readBitfield(
+    comptime RetType: type,
+    comptime bit_offset: usize,
+    comptime bit_width: u16,
+    bytes: anytype,
+) RetType {
+    return readBitfieldEndian(RetType, bit_offset, bit_width, bytes, builtin.cpu.arch.endian());
+}
+
+pub inline fn readBitfieldEndian(
+    comptime RetType: type,
+    comptime bit_offset: usize,
+    comptime bit_width: u16,
+    bytes: anytype,
+    comptime endian: std.builtin.Endian,
+) RetType {
+    // Keep comptime checks and slice arithmetic inline (no helper calls) so callers with many
+    // bitfield accesses do not exhaust Zig's default comptime eval branch quota.
+    comptime {
+        if (bit_width == 0) @compileError("bitfield width must be non-zero");
+        if (RetType != bool and @typeInfo(RetType) != .int) @compileError("expected bool or int");
+    }
+    const start_byte = @divFloor(bit_offset, 8);
+    const end_byte = @divFloor(bit_offset + bit_width + 7, 8);
+    const slice_len = end_byte - start_byte;
+    comptime {
+        if (slice_len == 0) @compileError("bitfield slice must be non-empty");
+        if (slice_len * 8 > std.math.maxInt(u16)) @compileError("bitfield slice exceeds u65535");
+    }
+    const rel_bit_offset = bit_offset - start_byte * 8;
+
+    const raw_bytes: [slice_len]u8 = switch (@typeInfo(@TypeOf(bytes))) {
+        .pointer => bytes[start_byte..end_byte].*,
+        .array => bytes[start_byte..end_byte].*,
+        else => @compileError("expected byte array or pointer"),
+    };
+
+    const SliceUInt = @Int(.unsigned, slice_len * 8);
+    const raw: SliceUInt = std.mem.readInt(SliceUInt, &raw_bytes, endian);
+    const shift: std.math.Log2Int(SliceUInt) = switch (endian) {
+        .little => @intCast(rel_bit_offset),
+        .big => @intCast(slice_len * 8 - rel_bit_offset - bit_width),
+    };
+    const FieldUInt = @Int(.unsigned, bit_width);
+    const bits: FieldUInt = @truncate(raw >> shift);
+    if (RetType == bool) return bits != 0;
+    const eff_width = @min(bit_width, @bitSizeOf(RetType));
+    const EffUInt = @Int(.unsigned, eff_width);
+    const FieldInt = @Int(@typeInfo(RetType).int.signedness, eff_width);
+    const typed: FieldInt = @bitCast(@as(EffUInt, @truncate(bits)));
+    return typed;
+}
+
+/// Writes `val` (of type `FieldType`) into a C bitfield at `bit_offset` of width `bit_width`
+/// inside `bytes_ptr` (pointer to `[N]u8`, preserving `volatile`), truncating to `bit_width`
+/// bits (or normalizing `!= 0` for `bool`), and returns the stored value widened to `FieldType`.
+pub inline fn writeBitfield(
+    comptime FieldType: type,
+    comptime bit_offset: usize,
+    comptime bit_width: u16,
+    bytes_ptr: anytype,
+    val: FieldType,
+) FieldType {
+    return writeBitfieldEndian(
+        FieldType,
+        bit_offset,
+        bit_width,
+        bytes_ptr,
+        val,
+        builtin.cpu.arch.endian(),
+    );
+}
+
+pub inline fn writeBitfieldEndian(
+    comptime FieldType: type,
+    comptime bit_offset: usize,
+    comptime bit_width: u16,
+    bytes_ptr: anytype,
+    val: FieldType,
+    comptime endian: std.builtin.Endian,
+) FieldType {
+    comptime {
+        if (bit_width == 0) @compileError("bitfield width must be non-zero");
+        if (FieldType != bool and @typeInfo(FieldType) != .int) {
+            @compileError("expected bool or int");
+        }
+        if (@typeInfo(@TypeOf(bytes_ptr)) != .pointer) {
+            @compileError("expected pointer to byte array");
+        }
+    }
+    const start_byte = @divFloor(bit_offset, 8);
+    const end_byte = @divFloor(bit_offset + bit_width + 7, 8);
+    const slice_len = end_byte - start_byte;
+    comptime {
+        if (slice_len == 0) @compileError("bitfield slice must be non-empty");
+        if (slice_len * 8 > std.math.maxInt(u16)) @compileError("bitfield slice exceeds u65535");
+    }
+    const rel_bit_offset = bit_offset - start_byte * 8;
+
+    var raw_bytes: [slice_len]u8 = bytes_ptr[start_byte..end_byte].*;
+    const SliceUInt = @Int(.unsigned, slice_len * 8);
+    var raw: SliceUInt = std.mem.readInt(SliceUInt, &raw_bytes, endian);
+    const shift: std.math.Log2Int(SliceUInt) = switch (endian) {
+        .little => @intCast(rel_bit_offset),
+        .big => @intCast(slice_len * 8 - rel_bit_offset - bit_width),
+    };
+    const FieldUInt = @Int(.unsigned, bit_width);
+    const field_bits: FieldUInt = if (FieldType == bool)
+        @intFromBool(val)
+    else if (@bitSizeOf(FieldType) >= bit_width)
+        @truncate(@as(@Int(.unsigned, @bitSizeOf(FieldType)), @bitCast(val)))
+    else blk: {
+        const wide: @Int(@typeInfo(FieldType).int.signedness, bit_width) = val;
+        break :blk @bitCast(wide);
+    };
+
+    const mask: SliceUInt = @as(SliceUInt, std.math.maxInt(FieldUInt)) << shift;
+    raw = (raw & ~mask) | (@as(SliceUInt, field_bits) << shift);
+    std.mem.writeInt(SliceUInt, &raw_bytes, raw, endian);
+    bytes_ptr[start_byte..end_byte].* = raw_bytes;
+
+    if (FieldType == bool) return field_bits != 0;
+    const eff_width = @min(bit_width, @bitSizeOf(FieldType));
+    const EffUInt = @Int(.unsigned, eff_width);
+    const FieldInt = @Int(@typeInfo(FieldType).int.signedness, eff_width);
+    return @as(FieldInt, @bitCast(@as(EffUInt, @truncate(field_bits))));
 }

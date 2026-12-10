@@ -347,3 +347,117 @@ test "CAST_OR_CALL calling" {
 
     try testing.expectEqual(Helper.identity(@as(c_uint, 100)), CAST_OR_CALL(Helper.identity, @as(c_uint, 100)));
 }
+
+test "readBitfield and writeBitfield little-endian and big-endian" {
+    // 3-byte indivisible span: two 12-bit fields (`unsigned a:12`, `signed b:12`).
+    var buf_le: [3]u8 = .{ 0, 0, 0 };
+    try testing.expectEqual(
+        @as(u32, 0xabc),
+        helpers.writeBitfieldEndian(u32, 0, 12, &buf_le, 0x1abc, .little),
+    );
+    try testing.expectEqual(
+        @as(i32, -5),
+        helpers.writeBitfieldEndian(i32, 12, 12, &buf_le, -5, .little),
+    );
+    try testing.expectEqual(
+        @as(u32, 0xabc),
+        helpers.readBitfieldEndian(u32, 0, 12, &buf_le, .little),
+    );
+    try testing.expectEqual(
+        @as(u32, 0xabc),
+        helpers.readBitfieldEndian(u32, 0, 12, buf_le, .little),
+    );
+    try testing.expectEqual(
+        @as(i32, -5),
+        helpers.readBitfieldEndian(i32, 12, 12, &buf_le, .little),
+    );
+    // Verify exact LE bytes: 0xabc in bits 0..12, 0xffb (-5 in 12-bit two's complement) in
+    // bits 12..24. Combined 24-bit value = 0xffb_abc -> bytes [0xbc, 0xba, 0xff].
+    try testing.expectEqual([3]u8{ 0xbc, 0xba, 0xff }, buf_le);
+
+    // Same 3-byte span in big-endian (MSB-first): `a:12 = 0xabc` in top 12 bits,
+    // `b:12 = 0xffb` in bottom 12 bits -> 0xabc_ffb -> bytes [0xab, 0xcf, 0xfb].
+    const LeBp = bitpack struct(u24) { a: u12, b: i12 };
+    try testing.expectEqual(
+        [3]u8{ 0xbc, 0xba, 0xff },
+        helpers.bitfieldBytesEndian(3, LeBp{ .a = 0xabc, .b = -5 }, .little),
+    );
+    const BeBp = bitpack struct(u24) { b: i12, a: u12 };
+    try testing.expectEqual(
+        [3]u8{ 0xab, 0xcf, 0xfb },
+        helpers.bitfieldBytesEndian(3, BeBp{ .a = 0xabc, .b = -5 }, .big),
+    );
+
+    var buf_be: [3]u8 = .{ 0, 0, 0 };
+    try testing.expectEqual(
+        @as(u32, 0xabc),
+        helpers.writeBitfieldEndian(u32, 0, 12, &buf_be, 0xabc, .big),
+    );
+    try testing.expectEqual(
+        @as(i32, -5),
+        helpers.writeBitfieldEndian(i32, 12, 12, &buf_be, -5, .big),
+    );
+    try testing.expectEqual([3]u8{ 0xab, 0xcf, 0xfb }, buf_be);
+    try testing.expectEqual(@as(u32, 0xabc), helpers.readBitfieldEndian(u32, 0, 12, &buf_be, .big));
+    try testing.expectEqual(@as(i32, -5), helpers.readBitfieldEndian(i32, 12, 12, &buf_be, .big));
+
+    // Signed 1-bit field (0 and -1), bool field, and volatile access on 5-byte span.
+    var buf5: [5]u8 = .{ 0, 0, 0, 0, 0 };
+    const vptr: *volatile [5]u8 = &buf5;
+    try testing.expectEqual(@as(c_int, -1), helpers.writeBitfield(c_int, 0, 1, vptr, 1));
+    try testing.expectEqual(@as(c_int, -1), helpers.readBitfield(c_int, 0, 1, vptr));
+    try testing.expectEqual(true, helpers.writeBitfield(bool, 1, 1, vptr, true));
+    try testing.expectEqual(true, helpers.readBitfield(bool, 1, 1, vptr));
+    try testing.expectEqual(
+        @as(u64, 0x123456789),
+        helpers.writeBitfield(u64, 2, 37, vptr, 0x123456789),
+    );
+    try testing.expectEqual(@as(u64, 0x123456789), helpers.readBitfield(u64, 2, 37, vptr));
+    // Ensure adjacent bits were not clobbered.
+    try testing.expectEqual(@as(c_int, -1), helpers.readBitfield(c_int, 0, 1, vptr));
+    try testing.expectEqual(true, helpers.readBitfield(bool, 1, 1, vptr));
+
+    // Unaligned multi-byte big-endian access, full-width unaligned u32, wide bool, and
+    // sign-extended overwide signed field.
+    var buf5_be: [5]u8 = .{ 0, 0, 0, 0, 0 };
+    try testing.expectEqual(
+        @as(u64, 0x123456789),
+        helpers.writeBitfieldEndian(u64, 2, 37, &buf5_be, 0x123456789, .big),
+    );
+    try testing.expectEqual(
+        @as(u64, 0x123456789),
+        helpers.readBitfieldEndian(u64, 2, 37, &buf5_be, .big),
+    );
+
+    var buf_u32: [5]u8 = .{ 0, 0, 0, 0, 0 };
+    try testing.expectEqual(
+        @as(u32, 0xdeadbeef),
+        helpers.writeBitfieldEndian(u32, 3, 32, &buf_u32, 0xdeadbeef, .little),
+    );
+    try testing.expectEqual(
+        @as(u32, 0xdeadbeef),
+        helpers.readBitfieldEndian(u32, 3, 32, &buf_u32, .little),
+    );
+
+    var buf_misc: [3]u8 = .{ 0, 0, 0 };
+    try testing.expectEqual(
+        true,
+        helpers.writeBitfieldEndian(bool, 0, 4, &buf_misc, true, .little),
+    );
+    try testing.expectEqual(
+        true,
+        helpers.readBitfieldEndian(bool, 0, 4, &buf_misc, .little),
+    );
+    try testing.expectEqual(
+        @as(i8, -1),
+        helpers.writeBitfieldEndian(i8, 4, 12, &buf_misc, -1, .little),
+    );
+    try testing.expectEqual(
+        @as(u16, 0xfff),
+        helpers.readBitfieldEndian(u16, 4, 12, &buf_misc, .little),
+    );
+    try testing.expectEqual(
+        @as(i8, -1),
+        helpers.readBitfieldEndian(i8, 4, 12, &buf_misc, .little),
+    );
+}
