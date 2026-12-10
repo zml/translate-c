@@ -18,6 +18,11 @@ test "casting to void with a macro" {
     macros.IGNORE_ME_8(42);
     macros.IGNORE_ME_9(42);
     macros.IGNORE_ME_10(42);
+    macros.IGNORE_ZERO();
+    macros.IGNORE_EXPR(@as(c_int, 1), @as(c_int, 2));
+    macros.IGNORE_VARIADIC();
+    try expectEqual(@as(c_int, 7), macros.IGNORE_COMMA(@as(c_int, 7)));
+    macros.IGNORE_BOTH(@as(c_int, 1), @as(c_int, 2));
 }
 
 test "initializer list expression" {

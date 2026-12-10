@@ -35,6 +35,11 @@ union U {
 #define IGNORE_ME_8(x) (volatile void)(x)
 #define IGNORE_ME_9(x) (const volatile void)(x)
 #define IGNORE_ME_10(x) (volatile const void)(x)
+#define IGNORE_ZERO() ((void)0)
+#define IGNORE_EXPR(a, b) ((void)((a) + (b)))
+#define IGNORE_VARIADIC(...) ((void)0)
+#define IGNORE_COMMA(x) ((void)0, (x))
+#define IGNORE_BOTH(a, b) ((void)(a), (void)(b))
 
 #define UNION_CAST(X) (union U)(X)
 #define CAST_OR_CALL_WITH_PARENS(type_or_fn, val) ((type_or_fn)(val))

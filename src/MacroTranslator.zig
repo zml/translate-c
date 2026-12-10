@@ -111,6 +111,7 @@ pub fn transFnMacro(mt: *MacroTranslator) ParseError!void {
             .zeroes,
             .zeroInit,
             => break :ret call.data.args[0],
+            .DISCARD => break :ret ZigNode.void,
             else => {},
         };
         break :ret try ZigTag.typeof.create(mt.t.arena, typeof_arg);
@@ -245,9 +246,16 @@ fn parseCExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
 
     var last = node;
     while (true) {
-        // suppress result
-        const ignore = try ZigTag.discard.create(arena, .{ .should_skip = false, .value = last });
-        try block_scope.statements.append(mt.t.gpa, ignore);
+        // Suppress intermediate results, except `__helpers.DISCARD` which already yields `void`.
+        const is_void_discard = if (last.castTag(.helper_call)) |call|
+            call.data.name == .DISCARD
+        else
+            false;
+        const stmt = if (is_void_discard)
+            last
+        else
+            try ZigTag.discard.create(arena, .{ .should_skip = false, .value = last });
+        try block_scope.statements.append(mt.t.gpa, stmt);
 
         last = try mt.parseCCondExpr(&block_scope.base);
         if (!mt.eat(.comma)) break;
@@ -902,6 +910,13 @@ fn parseCCastExpr(mt: *MacroTranslator, scope: *Scope) ParseError!ZigNode {
                 return mt.parseCPostfixExpr(scope, type_name);
             }
             const node_to_cast = try mt.parseCCastExpr(scope);
+            // `parseCSpecifierQualifierList` maps C `void` to `anyopaque` so pointer casts like
+            // `(void *)` work; a direct `(void)expr` cast must lower to `__helpers.DISCARD`.
+            if (type_name.castTag(.type)) |ty| {
+                if (mem.eql(u8, ty.data, "anyopaque")) {
+                    return mt.t.createHelperCallNode(.DISCARD, &.{node_to_cast});
+                }
+            }
             return mt.t.createHelperCallNode(.cast, &.{ type_name, node_to_cast });
         }
         mt.i -= 1; // l_paren
