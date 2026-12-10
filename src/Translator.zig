@@ -2672,6 +2672,14 @@ fn transCastExpr(
         },
         .union_cast => union_cast: {
             const union_type = try t.transType(scope, dest_qt, cast.l_paren);
+            if (t.typeWasDemotedToOpaque(dest_qt)) {
+                return t.fail(
+                    error.UnsupportedTranslation,
+                    cast.l_paren,
+                    "cannot cast to opaque type",
+                    .{},
+                );
+            }
 
             const operand_qt = cast.operand.qt(t.tree);
             const union_base = dest_qt.base(t.comp);
@@ -3295,8 +3303,28 @@ fn transMemberAccess(
         .ptr => member_access.base.qt(t.tree).childType(t.comp),
     };
     if (t.typeWasDemotedToOpaque(base_info)) {
-        return t.fail(error.UnsupportedTranslation, member_access.access_tok, "member access of demoted record", .{});
+        return t.fail(
+            error.UnsupportedTranslation,
+            member_access.access_tok,
+            "member access of demoted record",
+            .{},
+        );
     }
+
+    const base_node = opt_base orelse blk: {
+        const translated_base = try t.transExpr(scope, member_access.base, .used_non_bool);
+        // Translating `member_access.base` may lazily lower the outer record and demote it to
+        // opaque, so re-check before indexing `anonymous_record_field_names`.
+        if (t.typeWasDemotedToOpaque(base_info)) {
+            return t.fail(
+                error.UnsupportedTranslation,
+                member_access.access_tok,
+                "member access of demoted record",
+                .{},
+            );
+        }
+        break :blk translated_base;
+    };
 
     const record = base_info.getRecord(t.comp).?;
     const field = record.fields[member_access.member_index];
@@ -3304,7 +3332,6 @@ fn transMemberAccess(
         .parent = base_info.base(t.comp).qt,
         .field = field.qt,
     }).? else field.name.lookup(t.comp);
-    const base_node = opt_base orelse try t.transExpr(scope, member_access.base, .used_non_bool);
     const lhs = switch (kind) {
         .normal => base_node,
         .ptr => try ZigTag.deref.create(t.arena, base_node),
@@ -3974,14 +4001,22 @@ fn transUnionInit(
     used: ResultUsed,
 ) TransError!ZigNode {
     assert(used != .unused);
+    const union_type = try t.transType(scope, union_init.union_qt, union_init.l_brace_tok);
+    if (t.typeWasDemotedToOpaque(union_init.union_qt)) {
+        return t.fail(
+            error.UnsupportedTranslation,
+            union_init.l_brace_tok,
+            "cannot initialize opaque union",
+            .{},
+        );
+    }
+
     const init_expr = union_init.initializer orelse
         return .undefined_literal;
 
     if (init_expr.get(t.tree) == .default_init_expr) {
         return try t.transExpr(scope, init_expr, used);
     }
-
-    const union_type = try t.transType(scope, union_init.union_qt, union_init.l_brace_tok);
 
     const union_base = union_init.union_qt.base(t.comp);
     const field = union_base.type.@"union".fields[union_init.field_index];
@@ -4007,6 +4042,14 @@ fn transStructInit(
 ) TransError!ZigNode {
     assert(used != .unused);
     const struct_type = try t.transType(scope, struct_init.container_qt, struct_init.l_brace_tok);
+    if (t.typeWasDemotedToOpaque(struct_init.container_qt)) {
+        return t.fail(
+            error.UnsupportedTranslation,
+            struct_init.l_brace_tok,
+            "cannot initialize opaque struct",
+            .{},
+        );
+    }
     const field_inits = try t.arena.alloc(ast.Payload.ContainerInit.Initializer, struct_init.items.len);
 
     const struct_base = struct_init.container_qt.base(t.comp);
