@@ -5328,7 +5328,7 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
         .array_access_expr => |access| try t.transArrayAccess(scope, access, null, .accessor),
 
         .builtin_ref => unreachable,
-        .builtin_call_expr => |call| return t.transBuiltinCall(scope, call, used),
+        .builtin_call_expr => |call| return t.transBuiltinCall(scope, expr, call, used),
         .call_expr => |call| return t.transCall(scope, call, used),
 
         .builtin_types_compatible_p => |compatible| blk: {
@@ -7385,9 +7385,66 @@ fn transPrefetchBuiltin(
     });
 }
 
+fn isAddressOfStringLiteral(t: *const Translator, node: Node.Index) bool {
+    assert(t.tree.nodes.len > 0);
+    var cur = node;
+    for (0..t.tree.nodes.len) |_| {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |un| cur = un.operand,
+            .cast => |cast| switch (cast.kind) {
+                .no_op, .bitcast, .array_to_pointer => cur = cast.operand,
+                else => return false,
+            },
+            .generic_expr => |gen| cur = gen.chosen,
+            .generic_association_expr => |assoc| cur = assoc.expr,
+            .generic_default_expr => |def| cur = def.expr,
+            .string_literal_expr => return true,
+            else => return false,
+        }
+    } else unreachable;
+}
+
+/// Constant-folds `__builtin_constant_p(expr)` without evaluating `expr` at runtime.
+fn transBuiltinConstantP(
+    t: *Translator,
+    scope: *Scope,
+    call_node: Node.Index,
+    call: Node.BuiltinCall,
+    used: ResultUsed,
+) TransError!ZigNode {
+    assert(call_node.get(t.tree) == .builtin_call_expr);
+    assert(call.args.len == 1);
+
+    // Prefer Aro's pre-evaluated constant result; otherwise inspect the argument's evaluated
+    // value (rejecting non-null pointers to globals, while allowing string literals).
+    const is_const = if (t.tree.value_map.get(call_node)) |val|
+        !val.isZero(t.comp)
+    else if (t.tree.value_map.get(call.args[0])) |val|
+        !val.isPointer(t.comp) or val.isZero(t.comp)
+    else
+        t.isAddressOfStringLiteral(call.args[0]);
+
+    const lit: ZigNode = if (is_const) .one_literal else .zero_literal;
+    return switch (used) {
+        .unused => t.finishExpr(call.qt, used, lit),
+        .used => |b| switch (b) {
+            .bool => if (is_const) .true_literal else .false_literal,
+            .non_bool => try ZigTag.as.create(t.arena, .{
+                .lhs = try t.transType(scope, call.qt, call.builtin_tok),
+                .rhs = lit,
+            }),
+        },
+        .coerced => |b| switch (b) {
+            .bool => if (is_const) .true_literal else .false_literal,
+            .non_bool => lit,
+        },
+    };
+}
+
 fn transBuiltinCall(
     t: *Translator,
     scope: *Scope,
+    call_node: Node.Index,
     call: Node.BuiltinCall,
     used: ResultUsed,
 ) TransError!ZigNode {
@@ -7399,6 +7456,10 @@ fn transBuiltinCall(
 
     const builtin = builtins.get(t.comp, builtin_name) orelse
         return t.fail(error.UnsupportedTranslation, call.builtin_tok, "TODO implement function '{s}' in std.zig.c_builtins", .{builtin_name});
+
+    if (builtin.name == .constant_p and call.args.len == 1) {
+        return t.transBuiltinConstantP(scope, call_node, call, used);
+    }
 
     if (builtin.tag) |tag| switch (tag) {
         .byte_swap, .ceil, .cos, .sin, .exp, .exp2, .exp10, .abs, .log, .log2, .log10, .round, .sqrt, .trunc, .floor => {
