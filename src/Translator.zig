@@ -948,11 +948,39 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
         break :blk .{ try bs.createMangledName(base_name, false, prefix), prefix != null };
     };
 
+    const array_ty = variable.qt.get(t.comp, .array);
     if (t.typeWasDemotedToOpaque(variable.qt)) {
         switch (scope.id) {
-            .root => if (variable.storage_class != .@"extern")
-                return t.failDecl(scope, variable.name_tok, name, "non-extern variable has opaque type", .{}),
-            else => return t.failDecl(scope, variable.name_tok, name, "local variable has opaque type", .{}),
+            .root => {
+                if (variable.storage_class != .@"extern") {
+                    return t.failDecl(
+                        scope,
+                        variable.name_tok,
+                        name,
+                        "non-extern variable has opaque type",
+                        .{},
+                    );
+                }
+                if (array_ty) |arr| {
+                    // Only 1D incomplete extern arrays lower to `@extern(*T, ...)`.
+                    if (arr.len != .incomplete or arr.elem.is(t.comp, .array)) {
+                        return t.failDecl(
+                            scope,
+                            variable.name_tok,
+                            name,
+                            "extern array variable has opaque element type",
+                            .{},
+                        );
+                    }
+                }
+            },
+            else => return t.failDecl(
+                scope,
+                variable.name_tok,
+                name,
+                "local variable has opaque type",
+                .{},
+            ),
         }
     }
 
@@ -963,7 +991,6 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
         else => |e| return e,
     };
 
-    const array_ty = variable.qt.get(t.comp, .array);
     var is_const = variable.qt.@"const" or (array_ty != null and array_ty.?.elem.@"const");
     var is_extern = variable.storage_class == .@"extern";
 
@@ -996,9 +1023,15 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
                 is_extern = false;
                 is_const = true;
 
+                // `@extern` requires a non-optional pointer type; incomplete opaque arrays
+                // translate to `?*T`, so unwrap `.optional_type` to `*T` for the builtin call.
+                const extern_type = if (type_node.castTag(.optional_type)) |opt|
+                    opt.data
+                else
+                    type_node;
                 const name_str = try std.fmt.allocPrint(t.arena, "\"{s}\"", .{base_name});
                 break :init try ZigTag.builtin_extern.create(t.arena, .{
-                    .type = type_node,
+                    .type = extern_type,
                     .name = try ZigTag.string_literal.create(t.arena, name_str),
                 });
             }
@@ -1297,12 +1330,17 @@ fn transType(t: *Translator, scope: *Scope, qt: QualType, source_loc: TokenIndex
             switch (array_ty.len) {
                 .incomplete, .unspecified_variable => {
                     const elem_type = try t.transType(scope, elem_qt, source_loc);
-                    return ZigTag.c_pointer.create(t.arena, .{
+                    const ptr_info: @FieldType(ast.Payload.Pointer, "data") = .{
                         .is_const = elem_qt.@"const",
                         .is_volatile = elem_qt.@"volatile",
                         .is_allowzero = false,
                         .elem_type = elem_type,
-                    });
+                    };
+                    if (t.typeIsOpaque(elem_qt) or t.typeWasDemotedToOpaque(elem_qt)) {
+                        const ptr = try ZigTag.single_pointer.create(t.arena, ptr_info);
+                        return ZigTag.optional_type.create(t.arena, ptr);
+                    }
+                    return ZigTag.c_pointer.create(t.arena, ptr_info);
                 },
                 .fixed, .static => |len| {
                     const elem_type = try t.transType(scope, elem_qt, source_loc);
@@ -1626,7 +1664,7 @@ fn transTypeIntWidthOf(t: *Translator, qt: QualType, is_signed: bool) TypeError!
 // Type helpers
 // ============
 
-fn typeIsOpaque(t: *Translator, qt: QualType) bool {
+fn typeIsOpaque(t: *const Translator, qt: QualType) bool {
     return switch (qt.base(t.comp).type) {
         .void => true,
         .@"struct", .@"union" => |record_ty| {
@@ -1640,8 +1678,21 @@ fn typeIsOpaque(t: *Translator, qt: QualType) bool {
     };
 }
 
-fn typeWasDemotedToOpaque(t: *Translator, qt: QualType) bool {
-    return t.opaque_demotes.contains(qt.base(t.comp).qt);
+fn unwrapArrayElem(t: *const Translator, qt: QualType) QualType {
+    const max_array_depth = 1024;
+    var cur = qt;
+    for (0..max_array_depth) |_| {
+        const array_ty = cur.get(t.comp, .array) orelse break;
+        assert(array_ty.elem != cur);
+        cur = array_ty.elem;
+    }
+    assert(!cur.is(t.comp, .array));
+    return cur;
+}
+
+fn typeWasDemotedToOpaque(t: *const Translator, qt: QualType) bool {
+    const elem = t.unwrapArrayElem(qt);
+    return t.opaque_demotes.contains(elem.base(t.comp).qt);
 }
 
 fn typeHasWrappingOverflow(t: *Translator, qt: QualType) bool {
