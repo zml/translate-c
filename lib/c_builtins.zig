@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const c = std.c;
 
@@ -37,11 +38,23 @@ pub inline fn ceil(val: f64) f64 {
     return @ceil(val);
 }
 
-/// Returns the number of leading 0-bits in x, starting at the most significant bit position.
-/// In C if `val` is 0, the result is undefined; in zig it's the number of bits in a c_uint
+/// Returns the number of leading 0-bits in `val`, starting at the most significant bit position.
+/// In C if `val` is 0, the result is undefined; in Zig it is the bit width of the integer type.
+pub inline fn clzs(val: c_ushort) c_int {
+    return @as(c_int, @clz(val));
+}
+
 pub inline fn clz(val: c_uint) c_int {
     @setRuntimeSafety(false);
     return @as(c_int, @bitCast(@as(c_uint, @clz(val))));
+}
+
+pub inline fn clzl(val: c_ulong) c_int {
+    return @as(c_int, @clz(val));
+}
+
+pub inline fn clzll(val: c_ulonglong) c_int {
+    return @as(c_int, @clz(val));
 }
 
 pub inline fn constant_p(expr: anytype) c_int {
@@ -57,11 +70,23 @@ pub inline fn cos(val: f64) f64 {
     return @cos(val);
 }
 
-/// Returns the number of trailing 0-bits in val, starting at the least significant bit position.
-/// In C if `val` is 0, the result is undefined; in zig it's the number of bits in a c_uint
+/// Returns the number of trailing 0-bits in `val`, starting at the least significant bit position.
+/// In C if `val` is 0, the result is undefined; in Zig it is the bit width of the integer type.
+pub inline fn ctzs(val: c_ushort) c_int {
+    return @as(c_int, @ctz(val));
+}
+
 pub inline fn ctz(val: c_uint) c_int {
     @setRuntimeSafety(false);
     return @as(c_int, @bitCast(@as(c_uint, @ctz(val))));
+}
+
+pub inline fn ctzl(val: c_ulong) c_int {
+    return @as(c_int, @ctz(val));
+}
+
+pub inline fn ctzll(val: c_ulonglong) c_int {
+    return @as(c_int, @ctz(val));
 }
 
 pub inline fn exp2f(val: f32) f32 {
@@ -93,6 +118,31 @@ pub inline fn fabsf(val: f32) f32 {
 
 pub inline fn fabs(val: f64) f64 {
     return @abs(val);
+}
+
+/// Returns one plus the index of the least significant 1-bit of `val`, or 0 if `val == 0`.
+pub inline fn ffs(val: c_int) c_int {
+    comptime std.debug.assert(@bitSizeOf(c_uint) < std.math.maxInt(c_int));
+    if (val == 0) return 0;
+    const res = @as(c_int, @ctz(@as(c_uint, @bitCast(val)))) + 1;
+    std.debug.assert(res >= 1);
+    return res;
+}
+
+pub inline fn ffsl(val: c_long) c_int {
+    comptime std.debug.assert(@bitSizeOf(c_ulong) < std.math.maxInt(c_int));
+    if (val == 0) return 0;
+    const res = @as(c_int, @ctz(@as(c_ulong, @bitCast(val)))) + 1;
+    std.debug.assert(res >= 1);
+    return res;
+}
+
+pub inline fn ffsll(val: c_longlong) c_int {
+    comptime std.debug.assert(@bitSizeOf(c_ulonglong) < std.math.maxInt(c_int));
+    if (val == 0) return 0;
+    const res = @as(c_int, @ctz(@as(c_ulonglong, @bitCast(val)))) + 1;
+    std.debug.assert(res >= 1);
+    return res;
 }
 
 pub inline fn floorf(val: f32) f32 {
@@ -360,10 +410,87 @@ pub inline fn object_size(ptr: ?*const anyopaque, ty: c_int) usize {
     unreachable;
 }
 
-/// popcount of a c_uint will never exceed the capacity of a c_int
+/// The popcount of `c_uint`, `c_ulong`, or `c_ulonglong` never exceeds `maxInt(c_int)`.
 pub inline fn popcount(val: c_uint) c_int {
     @setRuntimeSafety(false);
     return @as(c_int, @bitCast(@as(c_uint, @popCount(val))));
+}
+
+pub inline fn popcountl(val: c_ulong) c_int {
+    return @as(c_int, @popCount(val));
+}
+
+pub inline fn popcountll(val: c_ulonglong) c_int {
+    return @as(c_int, @popCount(val));
+}
+
+pub inline fn popcountg(val: anytype) c_int {
+    comptime std.debug.assert(@bitSizeOf(@TypeOf(val)) <= std.math.maxInt(c_int));
+    return @as(c_int, @intCast(@popCount(val)));
+}
+
+/// Emits a data-cache prefetch hint for `addr`, silently ignoring null pointers.
+/// `rw` must be 0 (read) or 1 (write), and `locality` must be in `0..3`.
+pub inline fn prefetch(addr: anytype, comptime rw: anytype, comptime locality: anytype) void {
+    const rw_int: i64 = comptime switch (@typeInfo(@TypeOf(rw))) {
+        .int, .comptime_int => @intCast(rw),
+        .bool => @intFromBool(rw),
+        else => @compileError("expected integer rw in __builtin_prefetch"),
+    };
+    const loc_int: i64 = comptime switch (@typeInfo(@TypeOf(locality))) {
+        .int, .comptime_int => @intCast(locality),
+        .bool => @intFromBool(locality),
+        else => @compileError("expected integer locality in __builtin_prefetch"),
+    };
+    comptime {
+        if (rw_int != 0 and rw_int != 1) {
+            @compileError("__builtin_prefetch rw argument must be 0 or 1");
+        }
+        if (loc_int < 0 or loc_int > 3) {
+            @compileError("__builtin_prefetch locality argument must be between 0 and 3");
+        }
+    }
+    const ptr = switch (@typeInfo(@TypeOf(addr))) {
+        .null => return,
+        .optional => |opt| blk: {
+            const child_info = @typeInfo(opt.child);
+            if (child_info != .pointer or child_info.pointer.size == .slice) {
+                @compileError("expected non-slice pointer in __builtin_prefetch");
+            }
+            break :blk addr orelse return;
+        },
+        .pointer => |ptr_info| blk: {
+            if (ptr_info.size == .slice) {
+                @compileError("expected non-slice pointer in __builtin_prefetch");
+            }
+            break :blk addr;
+        },
+        else => @compileError("expected pointer in __builtin_prefetch"),
+    };
+    const maybe_ptr: ?*const anyopaque = @ptrCast(@volatileCast(ptr));
+    const raw_ptr = maybe_ptr orelse return;
+    @prefetch(raw_ptr, .{
+        .rw = if (rw_int != 0) .write else .read,
+        .locality = @intCast(loc_int),
+        .cache = .data,
+    });
+}
+
+/// Reads the x86/x86_64 time-stamp counter via the `rdtsc` instruction.
+pub inline fn rdtsc() c_ulonglong {
+    comptime std.debug.assert(@bitSizeOf(c_ulonglong) >= 64);
+    switch (builtin.cpu.arch) {
+        .x86, .x86_64 => {
+            var lo: u32 = undefined;
+            var hi: u32 = undefined;
+            asm volatile ("rdtsc"
+                : [lo] "={eax}" (lo),
+                  [hi] "={edx}" (hi),
+            );
+            return (@as(c_ulonglong, hi) << 32) | @as(c_ulonglong, lo);
+        },
+        else => @compileError("__rdtsc is only supported on x86 and x86_64 targets"),
+    }
 }
 
 pub inline fn roundf(val: f32) f32 {

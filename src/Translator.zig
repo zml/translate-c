@@ -6480,6 +6480,46 @@ fn transMemberDesignator(t: *Translator, scope: *Scope, arg: Node.Index) TransEr
     }
 }
 
+/// Normalizes C's variadic `__builtin_prefetch(addr [, rw [, locality]])` to 3 explicit
+/// arguments using GCC/Clang defaults (`rw = 0`, `locality = 3`).
+fn transPrefetchBuiltin(
+    t: *Translator,
+    scope: *Scope,
+    call: Node.BuiltinCall,
+) TransError!ZigNode {
+    if (call.args.len < 1 or call.args.len > 3) {
+        return t.fail(
+            error.UnsupportedTranslation,
+            call.builtin_tok,
+            "invalid argument count for __builtin_prefetch",
+            .{},
+        );
+    }
+    assert(call.args.len >= 1);
+    assert(call.args.len <= 3);
+
+    const prefetch_args = try t.arena.alloc(ZigNode, 3);
+    const addr_qt = call.args[0].qt(t.tree);
+    prefetch_args[0] = try t.transExpr(scope, call.args[0], .usedAs(t, addr_qt));
+    prefetch_args[1] = if (call.args.len >= 2)
+        try t.transExpr(scope, call.args[1], .usedAs(t, call.args[1].qt(t.tree)))
+    else
+        .zero_literal;
+    prefetch_args[2] = if (call.args.len >= 3)
+        try t.transExpr(scope, call.args[2], .usedAs(t, call.args[2].qt(t.tree)))
+    else
+        try t.createNumberNode(3);
+
+    const ref = try ZigTag.builtin_ref.create(t.arena, .{
+        .name = .prefetch,
+        .lib_name = null,
+    });
+    return ZigTag.call.create(t.arena, .{
+        .lhs = ref,
+        .args = prefetch_args,
+    });
+}
+
 fn transBuiltinCall(
     t: *Translator,
     scope: *Scope,
@@ -6520,6 +6560,10 @@ fn transBuiltinCall(
         .@"unreachable" => return .@"unreachable",
         else => unreachable,
     };
+
+    if (builtin.name == .prefetch) {
+        return t.transPrefetchBuiltin(scope, call);
+    }
 
     const arg_nodes = try t.arena.alloc(ZigNode, call.args.len);
     for (call.args, arg_nodes) |c_arg, *zig_arg| {
