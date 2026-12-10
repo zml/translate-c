@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const builtins = @import("builtins.zig");
 const helpers = @import("helpers.zig");
@@ -712,6 +713,7 @@ pub const Payload = struct {
         base: Payload,
         data: struct {
             layout: enum { @"bitpack", @"extern", none },
+            backing_int: ?u16 = null,
             fields: []Field,
             decls: []Node,
         },
@@ -2275,12 +2277,79 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
     }
 }
 
+fn renderContainerField(
+    c: *Context,
+    field: Payload.Container.Field,
+) Allocator.Error!NodeIndex {
+    assert(field.name.len > 0);
+    const name_tok = try c.addTokenFmt(
+        .identifier,
+        "{f}",
+        .{std.zig.fmtIdFlags(field.name, .{ .allow_primitive = true })},
+    );
+    _ = try c.addToken(.colon, ":");
+    const type_expr = try renderNode(c, field.type);
+
+    const align_expr_opt = if (field.alignment) |alignment| blk: {
+        assert(alignment > 0);
+        _ = try c.addToken(.keyword_align, "align");
+        _ = try c.addToken(.l_paren, "(");
+        const align_expr = try c.addNode(.{
+            .tag = .number_literal,
+            .main_token = try c.addTokenFmt(.number_literal, "{d}", .{alignment}),
+            .data = undefined,
+        });
+        _ = try c.addToken(.r_paren, ")");
+        break :blk align_expr;
+    } else null;
+
+    const value_expr_opt = if (field.default_value) |value| blk: {
+        _ = try c.addToken(.equal, "=");
+        break :blk try renderNode(c, value);
+    } else null;
+
+    const field_node = if (align_expr_opt) |align_expr| blk: {
+        if (value_expr_opt) |value_expr| {
+            break :blk try c.addNode(.{
+                .tag = .container_field,
+                .main_token = name_tok,
+                .data = .{ .node_and_extra = .{
+                    type_expr,
+                    try c.addExtra(std.zig.Ast.Node.ContainerField{
+                        .align_expr = align_expr,
+                        .value_expr = value_expr,
+                    }),
+                } },
+            });
+        } else {
+            break :blk try c.addNode(.{
+                .tag = .container_field_align,
+                .main_token = name_tok,
+                .data = .{ .node_and_node = .{
+                    type_expr,
+                    align_expr,
+                } },
+            });
+        }
+    } else try c.addNode(.{
+        .tag = .container_field_init,
+        .main_token = name_tok,
+        .data = .{ .node_and_opt_node = .{
+            type_expr,
+            .fromOptional(value_expr_opt),
+        } },
+    });
+    _ = try c.addToken(.comma, ",");
+    return field_node;
+}
+
 fn renderContainer(c: *Context, node: Node) !NodeIndex {
     const payload = @as(*Payload.Container, @alignCast(@fieldParentPtr("base", node.ptr_otherwise))).data;
-    if (payload.layout == .@"bitpack")
-        _ = try c.addToken(.keyword_bitpack, "bitpack")
-    else if (payload.layout == .@"extern")
+    if (payload.layout == .@"bitpack") {
+        _ = try c.addToken(.keyword_bitpack, "bitpack");
+    } else if (payload.layout == .@"extern") {
         _ = try c.addToken(.keyword_extern, "extern");
+    }
     const kind_tok = if (node.tag() == .@"struct")
         try c.addToken(.keyword_struct, "struct")
     else if (node.tag() == .@"union")
@@ -2290,69 +2359,29 @@ fn renderContainer(c: *Context, node: Node) !NodeIndex {
     else
         unreachable;
 
+    const backing_int_node: ?NodeIndex = if (payload.backing_int) |bits| blk: {
+        assert(node.tag() == .@"struct");
+        assert(payload.layout == .@"bitpack");
+        assert(bits > 0);
+        _ = try c.addToken(.l_paren, "(");
+        const arg_node = try c.addNode(.{
+            .tag = .identifier,
+            .main_token = try c.addTokenFmt(.identifier, "u{d}", .{bits}),
+            .data = undefined,
+        });
+        _ = try c.addToken(.r_paren, ")");
+        break :blk arg_node;
+    } else null;
+
     _ = try c.addToken(.l_brace, "{");
 
-    const num_decls = payload.decls.len;
-    const total_members = payload.fields.len + num_decls;
+    const total_members = payload.fields.len + payload.decls.len;
+
     const members = try c.gpa.alloc(NodeIndex, total_members);
     defer c.gpa.free(members);
 
     for (payload.fields, 0..) |field, i| {
-        const name_tok = try c.addTokenFmt(.identifier, "{f}", .{std.zig.fmtIdFlags(field.name, .{ .allow_primitive = true })});
-        _ = try c.addToken(.colon, ":");
-        const type_expr = try renderNode(c, field.type);
-
-        const align_expr_opt = if (field.alignment) |alignment| blk: {
-            _ = try c.addToken(.keyword_align, "align");
-            _ = try c.addToken(.l_paren, "(");
-            const align_expr = try c.addNode(.{
-                .tag = .number_literal,
-                .main_token = try c.addTokenFmt(.number_literal, "{d}", .{alignment}),
-                .data = undefined,
-            });
-            _ = try c.addToken(.r_paren, ")");
-            break :blk align_expr;
-        } else null;
-
-        const value_expr_opt = if (field.default_value) |value| blk: {
-            _ = try c.addToken(.equal, "=");
-            break :blk try renderNode(c, value);
-        } else null;
-
-        if (align_expr_opt) |align_expr| {
-            if (value_expr_opt) |value_expr| {
-                members[i] = try c.addNode(.{
-                    .tag = .container_field,
-                    .main_token = name_tok,
-                    .data = .{ .node_and_extra = .{
-                        type_expr,
-                        try c.addExtra(std.zig.Ast.Node.ContainerField{
-                            .align_expr = align_expr,
-                            .value_expr = value_expr,
-                        }),
-                    } },
-                });
-            } else {
-                members[i] = try c.addNode(.{
-                    .tag = .container_field_align,
-                    .main_token = name_tok,
-                    .data = .{ .node_and_node = .{
-                        type_expr,
-                        align_expr,
-                    } },
-                });
-            }
-        } else {
-            members[i] = try c.addNode(.{
-                .tag = .container_field_init,
-                .main_token = name_tok,
-                .data = .{ .node_and_opt_node = .{
-                    type_expr,
-                    .fromOptional(value_expr_opt),
-                } },
-            });
-        }
-        _ = try c.addToken(.comma, ",");
+        members[i] = try renderContainerField(c, field);
     }
     for (members[payload.fields.len..], payload.decls) |*member, decl| {
         member.* = try renderNode(c, decl);
@@ -2362,6 +2391,22 @@ fn renderContainer(c: *Context, node: Node) !NodeIndex {
         else => false,
     };
     _ = try c.addToken(.r_brace, "}");
+
+    if (backing_int_node) |arg_node| {
+        const span = try c.listToSpan(members);
+        const tag: std.zig.Ast.Node.Tag = if (total_members > 0 and trailing)
+            .container_decl_arg_trailing
+        else
+            .container_decl_arg;
+        return c.addNode(.{
+            .tag = tag,
+            .main_token = kind_tok,
+            .data = .{ .node_and_extra = .{
+                arg_node,
+                try c.addExtra(span),
+            } },
+        });
+    }
 
     if (total_members == 0) {
         return c.addNode(.{
@@ -3178,4 +3223,100 @@ fn renderParams(c: *Context, params: []Payload.Param, is_var_args: bool) !std.Ar
     _ = try c.addToken(.r_paren, ")");
 
     return rendered;
+}
+
+test "render bitpack struct with explicit backing int" {
+    const gpa = std.testing.allocator;
+
+    var arena_instance = std.heap.ArenaAllocator.init(gpa);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+
+    var fields_2 = [_]Payload.Container.Field{
+        .{
+            .name = "a",
+            .type = try Node.Tag.type.create(arena, "u4"),
+            .alignment = null,
+            .default_value = null,
+        },
+        .{
+            .name = "b",
+            .type = try Node.Tag.type.create(arena, "i4"),
+            .alignment = null,
+            .default_value = null,
+        },
+    };
+    var fields_3 = [_]Payload.Container.Field{
+        .{
+            .name = "a",
+            .type = try Node.Tag.type.create(arena, "u2"),
+            .alignment = null,
+            .default_value = null,
+        },
+        .{
+            .name = "b",
+            .type = try Node.Tag.type.create(arena, "u3"),
+            .alignment = null,
+            .default_value = null,
+        },
+        .{
+            .name = "c",
+            .type = try Node.Tag.type.create(arena, "i3"),
+            .alignment = null,
+            .default_value = null,
+        },
+    };
+    const nodes = [_]Node{
+        try Node.Tag.pub_var_simple.create(arena, .{
+            .name = "Empty",
+            .init = try Node.Tag.@"struct".create(arena, .{
+                .layout = .@"bitpack",
+                .backing_int = 8,
+                .fields = &.{},
+                .decls = &.{},
+            }),
+        }),
+        try Node.Tag.pub_var_simple.create(arena, .{
+            .name = "Two",
+            .init = try Node.Tag.@"struct".create(arena, .{
+                .layout = .@"bitpack",
+                .backing_int = 8,
+                .fields = &fields_2,
+                .decls = &.{},
+            }),
+        }),
+        try Node.Tag.pub_var_simple.create(arena, .{
+            .name = "Three",
+            .init = try Node.Tag.@"struct".create(arena, .{
+                .layout = .@"bitpack",
+                .backing_int = 8,
+                .fields = &fields_3,
+                .decls = &.{},
+            }),
+        }),
+    };
+
+    var tree = try render(gpa, &nodes);
+    defer tree.deinit(gpa);
+    defer gpa.free(tree.source);
+
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+
+    const rendered = try tree.renderAlloc(gpa);
+    defer gpa.free(rendered);
+
+    try std.testing.expectEqualStrings(
+        \\pub const Empty = bitpack struct(u8) {};
+        \\pub const Two = bitpack struct(u8) {
+        \\    a: u4,
+        \\    b: i4,
+        \\};
+        \\pub const Three = bitpack struct(u8) {
+        \\    a: u2,
+        \\    b: u3,
+        \\    c: i3,
+        \\};
+        \\
+    , rendered);
 }
