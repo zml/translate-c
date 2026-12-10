@@ -264,6 +264,22 @@ pub const Root = struct {
         }
     }
 
+    fn containerDeclName(decl: ast.Node) ?[]const u8 {
+        return switch (decl.tag()) {
+            .func => decl.castTag(.func).?.data.name,
+            .pub_inline_fn => decl.castTag(.pub_inline_fn).?.data.name,
+            .pub_var_simple, .var_simple => blk: {
+                const payload: *ast.Payload.SimpleVarDecl = @alignCast(
+                    @fieldParentPtr("base", decl.ptr_otherwise),
+                );
+                break :blk payload.data.name;
+            },
+            .var_decl => decl.castTag(.var_decl).?.data.name,
+            .alias => decl.castTag(.alias).?.data.actual,
+            else => null,
+        };
+    }
+
     pub fn processContainerMemberFns(root: *Root) !void {
         const gpa = root.translator.gpa;
         const arena = root.translator.arena;
@@ -283,6 +299,14 @@ pub const Root = struct {
                     // Avoid duplication with field names
                     for (payload.data.fields) |field| {
                         try member_names.put(gpa, field.name, {});
+                    }
+                    // Avoid duplication with existing declarations (e.g. flexible array or
+                    // bitfield accessors).
+                    for (payload.data.decls) |decl| {
+                        if (containerDeclName(decl)) |decl_name| {
+                            std.debug.assert(decl_name.len > 0);
+                            try member_names.put(gpa, decl_name, {});
+                        }
                     }
                     break :blk_record &payload.data.decls;
                 },
@@ -306,7 +330,7 @@ pub const Root = struct {
             const func_ref_vars = new_decls[old_decls.len..];
             var count: u32 = 0;
 
-            // Add members without mangling them - only fields may cause name conflicts
+            // Add members without mangling them; fields and existing declarations may conflict.
             for (members.member_fns.items) |func| {
                 const func_name = func.data.name.?;
                 const member_name_slot = try member_names.getOrPutValue(gpa, func_name, {});
