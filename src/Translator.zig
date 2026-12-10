@@ -251,6 +251,13 @@ pub const StrictFlexArraysLevel = enum {
 
 const Translator = @This();
 
+const GotoContext = struct {
+    switch_label: []const u8,
+    label_to_id: *const std.StringHashMapUnmanaged(u32),
+    segment_count: u32,
+    label_used: bool = false,
+};
+
 /// The C AST to be translated.
 tree: *const Tree,
 /// The compilation corresponding to the AST.
@@ -328,6 +335,8 @@ typedefs: std.array_hash_map.String(void) = .empty,
 
 /// The lhs lval of a compound assignment expression.
 compound_assign_dummy: ?ZigNode = null,
+/// Active labeled-switch goto context for the current function body.
+goto_ctx: ?*GotoContext = null,
 
 /// Set of variables whose initializers are currently being translated.
 /// Used to detect self-referential initializers.
@@ -3033,7 +3042,7 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
         param_id += 1;
     }
 
-    t.transCompoundStmtInline(body_stmt, &block_scope) catch |err| switch (err) {
+    t.transFnBodyCompoundStmt(body_stmt, &block_scope) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.SelfReferential => unreachable,
         error.UnsupportedTranslation,
@@ -3979,7 +3988,21 @@ fn transStmt(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode
         .case_stmt, .default_stmt => {
             return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO complex switch", .{});
         },
-        .goto_stmt, .computed_goto_stmt, .labeled_stmt => {
+        .goto_stmt => |goto_stmt| {
+            if (t.goto_ctx) |ctx| {
+                const label_name = t.tree.tokSlice(goto_stmt.label_tok);
+                if (ctx.label_to_id.get(label_name)) |seg_id| {
+                    assert(seg_id < ctx.segment_count);
+                    ctx.label_used = true;
+                    return ZigTag.continue_val.create(t.arena, .{
+                        .label = ctx.switch_label,
+                        .val = try t.createNumberNode(seg_id),
+                    });
+                }
+            }
+            return t.fail(error.UnsupportedTranslation, goto_stmt.label_tok, "TODO goto", .{});
+        },
+        .computed_goto_stmt, .labeled_stmt => {
             return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO goto", .{});
         },
         .asm_stmt => |asm_stmt| return t.transAsmStmt(scope, asm_stmt),
@@ -3995,6 +4018,524 @@ fn transStmt(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode
         },
         else => return t.transExpr(scope, stmt, .unused),
     }
+}
+
+fn typeContainsNodeIndex(comptime T: type) bool {
+    if (T == Node.Index) return true;
+    return switch (@typeInfo(T)) {
+        .optional => |opt| typeContainsNodeIndex(opt.child),
+        .pointer => |ptr| typeContainsNodeIndex(ptr.child),
+        .array => |arr| typeContainsNodeIndex(arr.child),
+        .@"struct" => |s| blk: {
+            inline for (s.field_types) |FT| {
+                if (typeContainsNodeIndex(FT)) break :blk true;
+            }
+            break :blk false;
+        },
+        .@"union" => |u| blk: {
+            inline for (u.field_types) |FT| {
+                if (typeContainsNodeIndex(FT)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Iteratively walks an Aro AST subtree starting at `root`, invoking `visitor.check(t, node)`
+/// on each node and stopping as soon as it returns `true`.
+fn visitAroNode(t: *const Translator, root: Node.Index, visitor: anytype) Error!bool {
+    @setEvalBranchQuota(10_000);
+    assert(t.tree.nodes.len > 0);
+    var stack: std.ArrayList(Node.Index) = .empty;
+    defer stack.deinit(t.gpa);
+    try stack.append(t.gpa, root);
+
+    while (stack.pop()) |node| {
+        if (visitor.check(t, node)) return true;
+        switch (node.get(t.tree)) {
+            .decl_ref_expr,
+            .enumeration_ref,
+            .function,
+            .struct_decl,
+            .union_decl,
+            .enum_decl,
+            .struct_forward_decl,
+            .union_forward_decl,
+            .enum_forward_decl,
+            .typedef,
+            .builtin_ref,
+            .addr_of_label,
+            => {},
+            .variable => |v| {
+                if (v.initializer) |init| try stack.append(t.gpa, init);
+            },
+            .return_stmt => |rs| switch (rs.operand) {
+                .expr => |expr| try stack.append(t.gpa, expr),
+                .implicit, .none => {},
+            },
+            .asm_stmt => |a| {
+                for (a.outputs) |out| try stack.append(t.gpa, out.expr);
+                for (a.inputs) |inp| try stack.append(t.gpa, inp.expr);
+            },
+            inline else => |payload| {
+                const P = @TypeOf(payload);
+                if (@typeInfo(P) == .@"struct") {
+                    inline for (comptime std.meta.fieldNames(P)) |fname| {
+                        const fval = @field(payload, fname);
+                        const FT = @TypeOf(fval);
+                        if (FT == Node.Index) {
+                            try stack.append(t.gpa, fval);
+                        } else if (FT == ?Node.Index) {
+                            if (fval) |child| try stack.append(t.gpa, child);
+                        } else if (FT == []const Node.Index) {
+                            try stack.appendSlice(t.gpa, fval);
+                        } else if (comptime typeContainsNodeIndex(FT)) {
+                            @compileError("visitAroNode: unhandled field " ++
+                                @typeName(P) ++ "." ++ fname);
+                        }
+                    }
+                }
+            },
+        }
+    }
+    return false;
+}
+
+fn stmtContainsGoto(t: *const Translator, node: Node.Index) Error!bool {
+    const Visitor = struct {
+        fn check(_: @This(), tr: *const Translator, n: Node.Index) bool {
+            return switch (n.get(tr.tree)) {
+                .goto_stmt, .computed_goto_stmt => true,
+                else => false,
+            };
+        }
+    };
+    return t.visitAroNode(node, Visitor{});
+}
+
+fn whileLoopHasUnlabeledBreak(gpa: mem.Allocator, body: ZigNode) Error!bool {
+    var stack: std.ArrayList(ZigNode) = .empty;
+    defer stack.deinit(gpa);
+    try stack.append(gpa, body);
+
+    while (stack.pop()) |node| {
+        switch (node.tag()) {
+            .@"break", .if_not_break => return true,
+            .break_val => {
+                if (node.castTag(.break_val).?.data.label == null) return true;
+            },
+            // Unlabeled breaks inside nested loops target those inner loops, not the outer one.
+            .while_true, .@"while" => {},
+            .block => try stack.appendSlice(gpa, node.castTag(.block).?.data.stmts),
+            .block_single => try stack.append(gpa, node.castTag(.block_single).?.data),
+            .@"if" => {
+                const if_node = node.castTag(.@"if").?.data;
+                try stack.append(gpa, if_node.then);
+                if (if_node.@"else") |e| try stack.append(gpa, e);
+            },
+            .@"switch" => {
+                for (node.castTag(.@"switch").?.data.cases) |case| {
+                    const case_body = if (case.castTag(.switch_else)) |some|
+                        some.data
+                    else if (case.castTag(.switch_prong)) |some|
+                        some.data.cond
+                    else
+                        unreachable;
+                    try stack.append(gpa, case_body);
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn isGotoSegmentTerminator(gpa: mem.Allocator, root: ZigNode) Error!bool {
+    var stack: std.ArrayList(ZigNode) = .empty;
+    defer stack.deinit(gpa);
+    try stack.append(gpa, root);
+
+    while (stack.pop()) |node| {
+        switch (node.tag()) {
+            .@"return",
+            .return_void,
+            .@"break",
+            .break_label,
+            .break_val,
+            .@"continue",
+            .continue_val,
+            .@"unreachable",
+            => {},
+            .block => {
+                const blk = node.castTag(.block).?.data;
+                // A labeled block can exit early via `break :label`.
+                if (blk.label != null or blk.stmts.len == 0) return false;
+                try stack.append(gpa, blk.stmts[blk.stmts.len - 1]);
+            },
+            .block_single => try stack.append(gpa, node.castTag(.block_single).?.data),
+            .@"if" => {
+                const if_node = node.castTag(.@"if").?.data;
+                const else_node = if_node.@"else" orelse return false;
+                try stack.append(gpa, if_node.then);
+                try stack.append(gpa, else_node);
+            },
+            .@"switch" => {
+                const sw = node.castTag(.@"switch").?.data;
+                if (sw.label != null or sw.cases.len == 0) return false;
+                for (sw.cases) |case| {
+                    const body = if (case.castTag(.switch_else)) |some|
+                        some.data
+                    else if (case.castTag(.switch_prong)) |some|
+                        some.data.cond
+                    else
+                        unreachable;
+                    try stack.append(gpa, body);
+                }
+            },
+            .while_true => {
+                if (try whileLoopHasUnlabeledBreak(gpa, node.castTag(.while_true).?.data)) {
+                    return false;
+                }
+            },
+            .@"while" => {
+                const w = node.castTag(.@"while").?.data;
+                if (w.cond.tag() != .true_literal) return false;
+                if (try whileLoopHasUnlabeledBreak(gpa, w.body)) return false;
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn isAroNoreturnCall(t: *const Translator, stmt: Node.Index) bool {
+    assert(t.tree.nodes.len > 0);
+    var cur = stmt;
+    for (0..t.tree.nodes.len) |_| {
+        switch (cur.get(t.tree)) {
+            .paren_expr => |un| cur = un.operand,
+            .cast => |c| {
+                if (c.kind == .to_void or c.kind == .no_op) {
+                    cur = c.operand;
+                } else {
+                    return false;
+                }
+            },
+            .call_expr => |call| {
+                const callee_node = if (t.unparenNode(call.callee, .cast)) |pair|
+                    pair[0].operand
+                else
+                    call.callee;
+                const ref, _ = t.unparenNode(callee_node, .decl_ref_expr) orelse return false;
+                if (t.tree.attr_map.hasAttribute(ref.decl, .noreturn)) return true;
+                if (ref.decl.get(t.tree) == .function) {
+                    if (ref.decl.get(t.tree).function.definition) |def| {
+                        return t.tree.attr_map.hasAttribute(def, .noreturn);
+                    }
+                }
+                return false;
+            },
+            .builtin_call_expr => |call| {
+                return mem.eql(u8, t.tree.tokSlice(call.builtin_tok), "__builtin_unreachable");
+            },
+            else => return false,
+        }
+    } else unreachable;
+}
+
+fn stripTopLabels(t: *const Translator, stmt: Node.Index) Node.Index {
+    assert(t.tree.nodes.len > 0);
+    var cur = stmt;
+    for (0..t.tree.nodes.len) |_| {
+        switch (cur.get(t.tree)) {
+            .labeled_stmt => |ls| cur = ls.body,
+            else => return cur,
+        }
+    } else unreachable;
+}
+
+const GotoSegment = struct {
+    stmts: std.ArrayList(Node.Index) = .empty,
+};
+
+fn findFirstGotoSplit(t: *const Translator, body: []const Node.Index) Error!usize {
+    assert(body.len > 0);
+    for (body, 0..) |stmt, idx| {
+        if (stmt.get(t.tree) == .labeled_stmt or try t.stmtContainsGoto(stmt)) return idx;
+    }
+    return body.len;
+}
+
+fn buildGotoSegments(
+    t: *Translator,
+    stmts: []const Node.Index,
+    segments: *std.ArrayList(GotoSegment),
+    label_to_id: *std.StringHashMapUnmanaged(u32),
+) TransError!void {
+    assert(stmts.len > 0);
+    assert(segments.items.len == 0);
+
+    for (stmts) |stmt| {
+        if (stmt.get(t.tree) == .labeled_stmt) {
+            const seg_id: u32 = @intCast(segments.items.len);
+            try segments.append(t.gpa, .{});
+            var cur = stmt;
+            for (0..t.tree.nodes.len) |_| {
+                if (cur.get(t.tree) != .labeled_stmt) break;
+                const ls = cur.get(t.tree).labeled_stmt;
+                const label_name = t.tree.tokSlice(ls.label_tok);
+                const gop = try label_to_id.getOrPut(t.gpa, label_name);
+                if (gop.found_existing) {
+                    return t.fail(
+                        error.UnsupportedTranslation,
+                        ls.label_tok,
+                        "duplicate label '{s}'",
+                        .{label_name},
+                    );
+                }
+                gop.value_ptr.* = seg_id;
+                cur = ls.body;
+            } else unreachable;
+
+            if (cur.get(t.tree) != .null_stmt) {
+                try segments.items[seg_id].stmts.append(t.gpa, cur);
+            }
+        } else {
+            if (segments.items.len == 0) try segments.append(t.gpa, .{});
+            try segments.items[segments.items.len - 1].stmts.append(t.gpa, stmt);
+        }
+    }
+    assert(segments.items.len > 0);
+}
+
+fn recordSegmentVarDecl(
+    t: *Translator,
+    var_node: Node.Index,
+    seg_idx: u32,
+    decl_to_seg: *std.AutoHashMapUnmanaged(Node.Index, u32),
+) TransError!void {
+    assert(var_node.get(t.tree) == .variable);
+    // Cleanup attributes run at function-scope exit in C, not at the end of a switch prong.
+    if (t.tree.attr_map.hasAttribute(var_node, .cleanup)) {
+        return t.fail(error.UnsupportedTranslation, var_node.tok(t.tree), "TODO goto", .{});
+    }
+    try decl_to_seg.put(t.gpa, var_node, seg_idx);
+}
+
+fn collectSegmentDecls(
+    t: *Translator,
+    segments: []const GotoSegment,
+    decl_to_seg: *std.AutoHashMapUnmanaged(Node.Index, u32),
+) TransError!void {
+    assert(segments.len > 0);
+    for (segments, 0..) |seg, seg_idx_usize| {
+        const seg_idx: u32 = @intCast(seg_idx_usize);
+        const is_final = seg_idx_usize + 1 == segments.len;
+        for (seg.stmts.items) |stmt| {
+            switch (stmt.get(t.tree)) {
+                .variable => try t.recordSegmentVarDecl(stmt, seg_idx, decl_to_seg),
+                .decl_stmt => |ds| {
+                    for (ds.decls) |d| {
+                        switch (d.get(t.tree)) {
+                            .variable => try t.recordSegmentVarDecl(d, seg_idx, decl_to_seg),
+                            else => if (!is_final) {
+                                return t.fail(
+                                    error.UnsupportedTranslation,
+                                    d.tok(t.tree),
+                                    "TODO goto",
+                                    .{},
+                                );
+                            },
+                        }
+                    }
+                },
+                .typedef,
+                .struct_decl,
+                .union_decl,
+                .enum_decl,
+                .struct_forward_decl,
+                .union_forward_decl,
+                .enum_forward_decl,
+                .function,
+                => if (!is_final) {
+                    return t.fail(
+                        error.UnsupportedTranslation,
+                        stmt.tok(t.tree),
+                        "TODO goto",
+                        .{},
+                    );
+                },
+                else => {},
+            }
+        }
+    }
+}
+
+/// Verifies in O(N) time that no local variable or type declared inside one goto segment
+/// is referenced from another segment (which would be out of scope across switch prongs).
+fn validateGotoSegments(t: *Translator, segments: []const GotoSegment) TransError!void {
+    assert(segments.len > 0);
+    var decl_to_seg: std.AutoHashMapUnmanaged(Node.Index, u32) = .empty;
+    defer decl_to_seg.deinit(t.gpa);
+
+    try t.collectSegmentDecls(segments, &decl_to_seg);
+    if (decl_to_seg.count() == 0) return;
+
+    const CrossRefVisitor = struct {
+        decl_to_seg: *const std.AutoHashMapUnmanaged(Node.Index, u32),
+        current_seg: u32,
+        bad_tok: TokenIndex = 0,
+
+        fn check(self: *@This(), tr: *const Translator, n: Node.Index) bool {
+            switch (n.get(tr.tree)) {
+                .decl_ref_expr => |dr| {
+                    if (self.decl_to_seg.get(dr.decl)) |decl_seg| {
+                        if (decl_seg != self.current_seg) {
+                            self.bad_tok = dr.name_tok;
+                            return true;
+                        }
+                    }
+                },
+                else => {},
+            }
+            return false;
+        }
+    };
+
+    for (segments, 0..) |seg, seg_idx_usize| {
+        var visitor: CrossRefVisitor = .{
+            .decl_to_seg = &decl_to_seg,
+            .current_seg = @intCast(seg_idx_usize),
+        };
+        for (seg.stmts.items) |stmt| {
+            if (try t.visitAroNode(stmt, &visitor)) {
+                assert(visitor.bad_tok != 0);
+                return t.fail(error.UnsupportedTranslation, visitor.bad_tok, "TODO goto", .{});
+            }
+        }
+    }
+}
+
+fn transStmtSliceInline(
+    t: *Translator,
+    stmts: []const Node.Index,
+    block: *Scope.Block,
+    strip_labels: bool,
+) TransError!bool {
+    for (stmts) |raw_stmt| {
+        const stmt = if (strip_labels) t.stripTopLabels(raw_stmt) else raw_stmt;
+        const result = try t.transStmt(&block.base, stmt);
+        switch (result.tag()) {
+            .declaration, .empty_block => {},
+            else => {
+                try block.statements.append(t.gpa, result);
+                if (try isGotoSegmentTerminator(t.gpa, result) or t.isAroNoreturnCall(stmt)) {
+                    return true;
+                }
+            },
+        }
+    }
+    return false;
+}
+
+fn transGotoSwitch(
+    t: *Translator,
+    block: *Scope.Block,
+    segments: []const GotoSegment,
+    label_to_id: *const std.StringHashMapUnmanaged(u32),
+) TransError!void {
+    assert(segments.len > 0);
+    const sw_label = try block.reserveMangledName("goto_sw");
+    var goto_ctx: GotoContext = .{
+        .switch_label = sw_label,
+        .label_to_id = label_to_id,
+        .segment_count = @intCast(segments.len),
+    };
+    const prev_goto = t.goto_ctx;
+    t.goto_ctx = &goto_ctx;
+    defer t.goto_ctx = prev_goto;
+
+    const cases = try t.arena.alloc(ZigNode, segments.len + 1);
+    for (segments, 0..) |seg, seg_idx| {
+        var prong_block = try Scope.Block.init(t, &block.base, false);
+        defer prong_block.deinit();
+
+        const exited = try t.transStmtSliceInline(seg.stmts.items, &prong_block, false);
+        if (!exited and seg_idx + 1 < segments.len) {
+            goto_ctx.label_used = true;
+            try prong_block.statements.append(t.gpa, try ZigTag.continue_val.create(t.arena, .{
+                .label = sw_label,
+                .val = try t.createNumberNode(seg_idx + 1),
+            }));
+        }
+
+        const prong_cases = try t.arena.alloc(ZigNode, 1);
+        prong_cases[0] = try t.createNumberNode(seg_idx);
+        cases[seg_idx] = try ZigTag.switch_prong.create(t.arena, .{
+            .cases = prong_cases,
+            .cond = try prong_block.complete(),
+        });
+    }
+    cases[segments.len] = try ZigTag.switch_else.create(t.arena, .@"unreachable");
+
+    const init_state = try ZigTag.as.create(t.arena, .{
+        .lhs = .u32,
+        .rhs = .zero_literal,
+    });
+    const sw_node = try ZigTag.@"switch".create(t.arena, .{
+        .label = if (goto_ctx.label_used) sw_label else null,
+        .cond = init_state,
+        .cases = cases,
+    });
+    try block.statements.append(t.gpa, sw_node);
+}
+
+fn transFnBodyCompoundStmt(
+    t: *Translator,
+    compound: Node.CompoundStmt,
+    block: *Scope.Block,
+) TransError!void {
+    const prev_goto = t.goto_ctx;
+    t.goto_ctx = null;
+    defer t.goto_ctx = prev_goto;
+
+    var has_top_level_label = false;
+    var has_any_goto = false;
+    for (compound.body) |stmt| {
+        if (stmt.get(t.tree) == .labeled_stmt) has_top_level_label = true;
+        if (!has_any_goto and try t.stmtContainsGoto(stmt)) has_any_goto = true;
+    }
+    if (!has_top_level_label) {
+        return t.transCompoundStmtInline(compound, block);
+    }
+    if (!has_any_goto) {
+        // Unused top-level labels require no labeled switch; strip them linearly.
+        _ = try t.transStmtSliceInline(compound.body, block, true);
+        return;
+    }
+
+    // Statements before the first top-level label or goto stay in the outer block
+    // so variables declared there remain in scope across all switch segments.
+    const first_split = try t.findFirstGotoSplit(compound.body);
+    assert(first_split < compound.body.len);
+
+    var segments: std.ArrayList(GotoSegment) = .empty;
+    defer {
+        for (segments.items) |*seg| seg.stmts.deinit(t.gpa);
+        segments.deinit(t.gpa);
+    }
+
+    var label_to_id: std.StringHashMapUnmanaged(u32) = .empty;
+    defer label_to_id.deinit(t.gpa);
+
+    try t.buildGotoSegments(compound.body[first_split..], &segments, &label_to_id);
+    try t.validateGotoSegments(segments.items);
+
+    const leading_exited = try t.transStmtSliceInline(compound.body[0..first_split], block, false);
+    if (leading_exited) return;
+
+    try t.transGotoSwitch(block, segments.items, &label_to_id);
 }
 
 fn transCompoundStmtInline(t: *Translator, compound: Node.CompoundStmt, block: *Scope.Block) TransError!void {

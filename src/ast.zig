@@ -118,6 +118,7 @@ pub const Node = extern union {
         switch_prong,
         break_val,
         break_label,
+        continue_val,
         @"return",
         field_access,
         field_builtin,
@@ -451,8 +452,10 @@ pub const Node = extern union {
                 .discard => Payload.Discard,
                 .@"if" => Payload.If,
                 .@"while" => Payload.While,
-                .@"switch", .array_init, .switch_prong => Payload.Switch,
+                .@"switch" => Payload.LabeledSwitch,
+                .array_init, .switch_prong => Payload.Switch,
                 .break_val => Payload.BreakVal,
+                .continue_val => Payload.ContinueVal,
                 .break_label => Payload.BreakLabel,
                 .call => Payload.Call,
                 .var_decl => Payload.VarDecl,
@@ -547,8 +550,8 @@ pub const Node = extern union {
                 return true;
             },
             .@"return", .return_void => true,
-            .@"break", .break_label => true,
-            .@"continue" => true,
+            .@"break", .break_label, .break_val => true,
+            .@"continue", .continue_val => true,
             .@"unreachable" => true,
             else => false,
         };
@@ -628,10 +631,27 @@ pub const Payload = struct {
         },
     };
 
+    pub const LabeledSwitch = struct {
+        base: Payload,
+        data: struct {
+            label: ?[]const u8 = null,
+            cond: Node,
+            cases: []Node,
+        },
+    };
+
     pub const BreakVal = struct {
         base: Payload,
         data: struct {
             label: ?[]const u8,
+            val: Node,
+        },
+    };
+
+    pub const ContinueVal = struct {
+        base: Payload,
+        data: struct {
+            label: []const u8,
             val: Node,
         },
     };
@@ -1201,6 +1221,21 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 .data = .{ .opt_token_and_opt_node = .{
                     .fromToken(label),
                     .none,
+                } },
+            });
+        },
+        .continue_val => {
+            const payload = node.castTag(.continue_val).?.data;
+            assert(payload.label.len > 0);
+            const tok = try c.addToken(.keyword_continue, "continue");
+            _ = try c.addToken(.colon, ":");
+            const label_tok = try c.addIdentifier(payload.label);
+            return c.addNode(.{
+                .tag = .@"continue",
+                .main_token = tok,
+                .data = .{ .opt_token_and_opt_node = .{
+                    .fromToken(label_tok),
+                    (try renderNode(c, payload.val)).toOptional(),
                 } },
             });
         },
@@ -1965,7 +2000,13 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
         },
         .@"switch" => {
             const payload = node.castTag(.@"switch").?.data;
-            const switch_tok = try c.addToken(.keyword_switch, "switch");
+            const main_tok = if (payload.label) |lbl| blk: {
+                assert(lbl.len > 0);
+                const label_tok = try c.addIdentifier(lbl);
+                _ = try c.addToken(.colon, ":");
+                _ = try c.addToken(.keyword_switch, "switch");
+                break :blk label_tok;
+            } else try c.addToken(.keyword_switch, "switch");
             _ = try c.addToken(.l_paren, "(");
             const cond = try renderNode(c, payload.cond);
             _ = try c.addToken(.r_paren, ")");
@@ -1981,7 +2022,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             _ = try c.addToken(.r_brace, "}");
             return c.addNode(.{
                 .tag = .switch_comma,
-                .main_token = switch_tok,
+                .main_token = main_tok,
                 .data = .{ .node_and_extra = .{
                     cond,
                     try c.addExtra(NodeSubRange{
@@ -2736,6 +2777,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .@"break",
         .break_val,
         .break_label,
+        .continue_val,
         .pub_inline_fn,
         .discard,
         .@"continue",
@@ -3605,6 +3647,95 @@ test "render inline asm with simple and clobber forms" {
         \\        .cc = true,
         \\        .rax = true,
         \\    });
+        \\}
+        \\
+    , rendered);
+}
+
+test "render labeled switch and continue_val" {
+    const gpa = std.testing.allocator;
+
+    var arena_instance = std.heap.ArenaAllocator.init(gpa);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+
+    var prong0_cases = [_]Node{.zero_literal};
+    var prong0_stmts = [_]Node{
+        try Node.Tag.continue_val.create(arena, .{
+            .label = "goto_sw",
+            .val = .one_literal,
+        }),
+    };
+    var prong1_cases = [_]Node{.one_literal};
+    var prong1_stmts = [_]Node{.return_void};
+    var sw_cases = [_]Node{
+        try Node.Tag.switch_prong.create(arena, .{
+            .cases = &prong0_cases,
+            .cond = try Node.Tag.block.create(arena, .{
+                .label = null,
+                .stmts = &prong0_stmts,
+            }),
+        }),
+        try Node.Tag.switch_prong.create(arena, .{
+            .cases = &prong1_cases,
+            .cond = try Node.Tag.block.create(arena, .{
+                .label = null,
+                .stmts = &prong1_stmts,
+            }),
+        }),
+        try Node.Tag.switch_else.create(arena, .@"unreachable"),
+    };
+    var body_stmts = [_]Node{
+        try Node.Tag.@"switch".create(arena, .{
+            .label = "goto_sw",
+            .cond = try Node.Tag.as.create(arena, .{
+                .lhs = .u32,
+                .rhs = .zero_literal,
+            }),
+            .cases = &sw_cases,
+        }),
+    };
+    const nodes = [_]Node{
+        try Node.Tag.func.create(arena, .{
+            .is_pub = true,
+            .is_extern = false,
+            .is_export = false,
+            .is_inline = false,
+            .name = "f",
+            .linksection_string = null,
+            .explicit_callconv = null,
+            .params = &.{},
+            .return_type = .void_type,
+            .body = try Node.Tag.block.create(arena, .{
+                .label = null,
+                .stmts = &body_stmts,
+            }),
+            .alignment = null,
+            .is_var_args = false,
+        }),
+    };
+
+    var tree = try render(gpa, &nodes);
+    defer tree.deinit(gpa);
+    defer gpa.free(tree.source);
+
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+
+    const rendered = try tree.renderAlloc(gpa);
+    defer gpa.free(rendered);
+
+    try std.testing.expectEqualStrings(
+        \\pub fn f() void {
+        \\    goto_sw: switch (@as(u32, 0)) {
+        \\        0 => {
+        \\            continue :goto_sw 1;
+        \\        },
+        \\        1 => {
+        \\            return;
+        \\        },
+        \\        else => unreachable,
+        \\    }
         \\}
         \\
     , rendered);

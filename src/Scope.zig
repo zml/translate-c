@@ -159,7 +159,7 @@ pub const Block = struct {
         const alias_base = if (prefix_opt) |prefix|
             try std.fmt.allocPrint(arena, "{s}_{s}", .{ prefix, name })
         else
-            name;
+            name_copy;
         var proposed_name = alias_base;
         while (block.contains(proposed_name)) {
             block.mangle_count += 1;
@@ -167,7 +167,9 @@ pub const Block = struct {
         }
         const new_mangle = try block.variables.addOne(block.translator.gpa);
         if (reservation) {
-            new_mangle.* = .{ .name = name_copy, .alias = name_copy };
+            // Leave `.name` empty so synthetic reservations are invisible to `getAlias`
+            // and never hijack lookups of outer static/extern declarations.
+            new_mangle.* = .{ .name = "", .alias = proposed_name };
         } else {
             new_mangle.* = .{ .name = name_copy, .alias = proposed_name };
         }
