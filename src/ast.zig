@@ -2152,21 +2152,27 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
             }
             _ = try c.addToken(.r_brace, "}");
 
-            if (payload.len < 3) {
-                return c.addNode(.{
+            switch (inits.len) {
+                0 => return c.addNode(.{
+                    .tag = .struct_init_dot_two,
+                    .main_token = l_brace,
+                    .data = .{ .opt_node_and_opt_node = .{
+                        .none, .none,
+                    } },
+                }),
+                1, 2 => return c.addNode(.{
                     .tag = .struct_init_dot_two_comma,
                     .main_token = l_brace,
                     .data = .{ .opt_node_and_opt_node = .{
-                        if (inits.len >= 1) inits[0].toOptional() else .none,
+                        inits[0].toOptional(),
                         if (inits.len >= 2) inits[1].toOptional() else .none,
                     } },
-                });
-            } else {
-                return c.addNode(.{
+                }),
+                else => return c.addNode(.{
                     .tag = .struct_init_dot_comma,
                     .main_token = l_brace,
                     .data = .{ .extra_range = try c.listToSpan(inits) },
-                });
+                }),
             }
         },
         .container_init => {
@@ -3319,4 +3325,31 @@ test "render bitpack struct with explicit backing int" {
         \\};
         \\
     , rendered);
+}
+
+test "render empty container_init_dot" {
+    const gpa = std.testing.allocator;
+
+    var arena_instance = std.heap.ArenaAllocator.init(gpa);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+
+    const nodes = [_]Node{
+        try Node.Tag.pub_var_simple.create(arena, .{
+            .name = "empty",
+            .init = try Node.Tag.container_init_dot.create(arena, &.{}),
+        }),
+    };
+
+    var tree = try render(gpa, &nodes);
+    defer tree.deinit(gpa);
+    defer gpa.free(tree.source);
+
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+
+    const rendered = try tree.renderAlloc(gpa);
+    defer gpa.free(rendered);
+
+    try std.testing.expectEqualStrings("pub const empty = .{};\n", rendered);
 }
