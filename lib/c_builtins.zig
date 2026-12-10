@@ -18,6 +18,381 @@ pub inline fn assume(cond: bool) void {
     if (!cond) unreachable;
 }
 
+pub inline fn atomic_add_fetch(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Add, val, memorder);
+    return atomicApplyOp(T, old, .Add, val);
+}
+
+pub inline fn atomic_always_lock_free(size: anytype, ptr: anytype) bool {
+    const sz = atomicCoerceInt(usize, size);
+    if (!atomicSizeLockFree(sz)) return false;
+    return switch (@typeInfo(@TypeOf(ptr))) {
+        .null => true,
+        .comptime_int, .int => blk: {
+            const addr = atomicCoerceInt(usize, ptr);
+            break :blk addr == 0 or (addr % sz) == 0;
+        },
+        .pointer => |p| blk: {
+            if (p.size == .slice) {
+                @compileError("expected non-slice pointer in __atomic_always_lock_free");
+            }
+            if (atomicPtrAlign(p) >= sz) break :blk true;
+            // Aro implicitly casts the pointer parameter to `const volatile void *`,
+            // erasing the pointee alignment; fall back to checking the address alignment.
+            if (p.child == anyopaque) {
+                const addr = @intFromPtr(ptr);
+                break :blk addr == 0 or (addr % sz) == 0;
+            }
+            if (p.size == .c) break :blk ptr == null;
+            break :blk false;
+        },
+        .optional => |opt| blk: {
+            const child = @typeInfo(opt.child);
+            if (child != .pointer or child.pointer.size == .slice) {
+                @compileError("expected non-slice pointer in __atomic_always_lock_free");
+            }
+            if (atomicPtrAlign(child.pointer) >= sz) break :blk true;
+            if (child.pointer.child == anyopaque) {
+                const addr = @intFromPtr(ptr);
+                break :blk addr == 0 or (addr % sz) == 0;
+            }
+            break :blk ptr == null;
+        },
+        else => @compileError("expected pointer or null in __atomic_always_lock_free"),
+    };
+}
+
+pub inline fn atomic_and_fetch(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwDispatch(T, atomicMutPtr(T, ptr), .And, val, memorder);
+    return atomicApplyOp(T, old, .And, val);
+}
+
+pub inline fn atomic_clear(ptr: anytype, memorder: anytype) void {
+    atomic_store_n(atomicMutPtr(u8, ptr), @as(u8, 0), memorder);
+}
+
+pub inline fn atomic_compare_exchange(
+    ptr: anytype,
+    expected: anytype,
+    desired_ptr: anytype,
+    weak: anytype,
+    success_memorder: anytype,
+    failure_memorder: anytype,
+) bool {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomic_compare_exchange_n(
+        ptr,
+        expected,
+        atomicConstPtr(T, desired_ptr).*,
+        weak,
+        success_memorder,
+        failure_memorder,
+    );
+}
+
+pub inline fn atomic_compare_exchange_n(
+    ptr: anytype,
+    expected: anytype,
+    desired: anytype,
+    weak: anytype,
+    success_memorder: anytype,
+    failure_memorder: anytype,
+) bool {
+    const T = AtomicElem(@TypeOf(ptr));
+    const args: AtomicCmpXchgArgs(T) = .{
+        .ptr = atomicMutPtr(T, ptr),
+        .expected = atomicMutPtr(T, expected),
+        .desired = atomicCoerce(T, desired),
+        .is_weak = if (@TypeOf(weak) == bool) weak else weak != 0,
+    };
+    const succ = normalizeAtomicOrder(success_memorder);
+    const fail = normalizeAtomicOrder(failure_memorder);
+
+    // LLVM and Zig require failure ordering to be load-valid and no stronger than success
+    // ordering. Strengthen success when needed instead of weakening the caller's failure order.
+    return switch (fail) {
+        .monotonic => switch (succ) {
+            .monotonic => atomicCmpXchgOrder(T, &args, .monotonic, .monotonic),
+            .acquire => atomicCmpXchgOrder(T, &args, .acquire, .monotonic),
+            .release => atomicCmpXchgOrder(T, &args, .release, .monotonic),
+            .acq_rel => atomicCmpXchgOrder(T, &args, .acq_rel, .monotonic),
+            .seq_cst => atomicCmpXchgOrder(T, &args, .seq_cst, .monotonic),
+        },
+        .acquire => switch (succ) {
+            .monotonic, .acquire => atomicCmpXchgOrder(T, &args, .acquire, .acquire),
+            .release, .acq_rel => atomicCmpXchgOrder(T, &args, .acq_rel, .acquire),
+            .seq_cst => atomicCmpXchgOrder(T, &args, .seq_cst, .acquire),
+        },
+        .release, .acq_rel, .seq_cst => atomicCmpXchgOrder(T, &args, .seq_cst, .seq_cst),
+    };
+}
+
+pub inline fn atomic_exchange(
+    ptr: anytype,
+    val_ptr: anytype,
+    ret_ptr: anytype,
+    memorder: anytype,
+) void {
+    const T = AtomicElem(@TypeOf(ptr));
+    const ret = atomicMutPtr(T, ret_ptr);
+    ret.* = atomic_exchange_n(ptr, atomicConstPtr(T, val_ptr).*, memorder);
+}
+
+pub inline fn atomic_exchange_n(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const raw_ptr = atomicMutPtr(T, ptr);
+    const coerced = atomicCoerce(T, val);
+    return switch (normalizeAtomicOrder(memorder)) {
+        .monotonic => atomicXchgOrder(T, raw_ptr, coerced, .monotonic),
+        .acquire => atomicXchgOrder(T, raw_ptr, coerced, .acquire),
+        .release => atomicXchgOrder(T, raw_ptr, coerced, .release),
+        .acq_rel => atomicXchgOrder(T, raw_ptr, coerced, .acq_rel),
+        .seq_cst => atomicXchgOrder(T, raw_ptr, coerced, .seq_cst),
+    };
+}
+
+pub inline fn atomic_fetch_add(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Add, val, memorder);
+}
+
+pub inline fn atomic_fetch_and(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwDispatch(T, atomicMutPtr(T, ptr), .And, val, memorder);
+}
+
+pub inline fn atomic_fetch_nand(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Nand, val, memorder);
+}
+
+pub inline fn atomic_fetch_or(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Or, val, memorder);
+}
+
+pub inline fn atomic_fetch_sub(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Sub, val, memorder);
+}
+
+pub inline fn atomic_fetch_xor(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Xor, val, memorder);
+}
+
+pub inline fn atomic_is_lock_free(size: anytype, ptr: anytype) bool {
+    const sz = atomicCoerceInt(usize, size);
+    if (!atomicSizeLockFree(sz)) return false;
+    return switch (@typeInfo(@TypeOf(ptr))) {
+        .null => true,
+        .comptime_int, .int => blk: {
+            const addr = atomicCoerceInt(usize, ptr);
+            break :blk addr == 0 or (addr % sz) == 0;
+        },
+        .pointer => |p| blk: {
+            if (p.size == .slice) {
+                @compileError("expected non-slice pointer in __atomic_is_lock_free");
+            }
+            if (atomicPtrAlign(p) >= sz) break :blk true;
+            const addr = @intFromPtr(ptr);
+            break :blk addr == 0 or (addr % sz) == 0;
+        },
+        .optional => |opt| blk: {
+            const child = @typeInfo(opt.child);
+            if (child != .pointer or child.pointer.size == .slice) {
+                @compileError("expected non-slice pointer in __atomic_is_lock_free");
+            }
+            if (atomicPtrAlign(child.pointer) >= sz) break :blk true;
+            const addr = @intFromPtr(ptr);
+            break :blk addr == 0 or (addr % sz) == 0;
+        },
+        else => @compileError("expected pointer or null in __atomic_is_lock_free"),
+    };
+}
+
+pub inline fn atomic_load(ptr: anytype, ret: anytype, memorder: anytype) void {
+    const T = AtomicElem(@TypeOf(ptr));
+    const ret_ptr = atomicMutPtr(T, ret);
+    ret_ptr.* = atomic_load_n(ptr, memorder);
+}
+
+pub inline fn atomic_load_n(ptr: anytype, memorder: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const raw_ptr = atomicConstPtr(T, ptr);
+    return switch (normalizeAtomicOrder(memorder)) {
+        .monotonic => atomicLoadOrder(T, raw_ptr, .monotonic),
+        .acquire => atomicLoadOrder(T, raw_ptr, .acquire),
+        .release, .acq_rel, .seq_cst => atomicLoadOrder(T, raw_ptr, .seq_cst),
+    };
+}
+
+pub inline fn atomic_nand_fetch(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Nand, val, memorder);
+    return atomicApplyOp(T, old, .Nand, val);
+}
+
+pub inline fn atomic_or_fetch(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Or, val, memorder);
+    return atomicApplyOp(T, old, .Or, val);
+}
+
+pub inline fn atomic_signal_fence(memorder: anytype) void {
+    if (normalizeAtomicOrder(memorder) != .monotonic) {
+        asm volatile ("" ::: .{ .memory = true });
+    }
+}
+
+pub inline fn atomic_store(ptr: anytype, val_ptr: anytype, memorder: anytype) void {
+    const T = AtomicElem(@TypeOf(ptr));
+    atomic_store_n(ptr, atomicConstPtr(T, val_ptr).*, memorder);
+}
+
+pub inline fn atomic_store_n(ptr: anytype, val: anytype, memorder: anytype) void {
+    const T = AtomicElem(@TypeOf(ptr));
+    const raw_ptr = atomicMutPtr(T, ptr);
+    const coerced = atomicCoerce(T, val);
+    switch (normalizeAtomicOrder(memorder)) {
+        .monotonic => atomicStoreOrder(T, raw_ptr, coerced, .monotonic),
+        .release => atomicStoreOrder(T, raw_ptr, coerced, .release),
+        .acquire, .acq_rel, .seq_cst => atomicStoreOrder(T, raw_ptr, coerced, .seq_cst),
+    }
+}
+
+pub inline fn atomic_sub_fetch(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Sub, val, memorder);
+    return atomicApplyOp(T, old, .Sub, val);
+}
+
+pub inline fn atomic_test_and_set(ptr: anytype, memorder: anytype) bool {
+    return atomicRmwDispatch(u8, atomicMutPtr(u8, ptr), .Xchg, @as(u8, 1), memorder) != 0;
+}
+
+pub inline fn atomic_thread_fence(memorder: anytype) void {
+    const order = normalizeAtomicOrder(memorder);
+    if (order == .monotonic) return;
+    switch (builtin.cpu.arch) {
+        .x86_64 => switch (order) {
+            .seq_cst => asm volatile ("mfence" ::: .{ .memory = true }),
+            .acquire, .release, .acq_rel => asm volatile ("" ::: .{ .memory = true }),
+            .monotonic => unreachable,
+        },
+        .x86 => switch (order) {
+            // `lock orl` modifies EFLAGS, so clobber `.cc` in addition to `.memory`.
+            .seq_cst => asm volatile ("lock orl $0, (%%esp)" ::: .{ .memory = true, .cc = true }),
+            .acquire, .release, .acq_rel => asm volatile ("" ::: .{ .memory = true }),
+            .monotonic => unreachable,
+        },
+        .aarch64, .aarch64be => switch (order) {
+            .acquire => asm volatile ("dmb ishld" ::: .{ .memory = true }),
+            .release, .acq_rel, .seq_cst => asm volatile ("dmb ish" ::: .{ .memory = true }),
+            .monotonic => unreachable,
+        },
+        .arm, .armeb, .thumb, .thumbeb => {
+            if (comptime std.Target.arm.featureSetHasAny(builtin.cpu.features, .{ .db, .v7 })) {
+                asm volatile ("dmb ish" ::: .{ .memory = true });
+            } else {
+                var dummy: u32 = 0;
+                _ = @atomicRmw(u32, &dummy, .Xchg, 0, .seq_cst);
+                asm volatile ("" ::: .{ .memory = true });
+            }
+        },
+        .riscv32, .riscv32be, .riscv64, .riscv64be => switch (order) {
+            .acquire => asm volatile ("fence r, rw" ::: .{ .memory = true }),
+            .release => asm volatile ("fence rw, w" ::: .{ .memory = true }),
+            .acq_rel, .seq_cst => asm volatile ("fence rw, rw" ::: .{ .memory = true }),
+            .monotonic => unreachable,
+        },
+        .powerpc64, .powerpc64le => switch (order) {
+            .seq_cst => asm volatile ("sync" ::: .{ .memory = true }),
+            .acquire, .release, .acq_rel => asm volatile ("lwsync" ::: .{ .memory = true }),
+            .monotonic => unreachable,
+        },
+        .loongarch32, .loongarch64 => {
+            asm volatile ("dbar 0" ::: .{ .memory = true });
+        },
+        .s390x => switch (order) {
+            .seq_cst => {
+                if (comptime std.Target.s390x.featureSetHas(builtin.cpu.features, .fbcrs)) {
+                    asm volatile ("bcr 14, 0" ::: .{ .memory = true });
+                } else {
+                    asm volatile ("bcr 15, 0" ::: .{ .memory = true });
+                }
+            },
+            .acquire, .release, .acq_rel => asm volatile ("" ::: .{ .memory = true }),
+            .monotonic => unreachable,
+        },
+        else => {
+            var dummy: u32 = 0;
+            _ = @atomicRmw(u32, &dummy, .Xchg, 0, .seq_cst);
+            asm volatile ("" ::: .{ .memory = true });
+        },
+    }
+}
+
+pub inline fn atomic_xor_fetch(
+    ptr: anytype,
+    val: anytype,
+    memorder: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwDispatch(T, atomicMutPtr(T, ptr), .Xor, val, memorder);
+    return atomicApplyOp(T, old, .Xor, val);
+}
+
 pub inline fn bswap16(val: u16) u16 {
     return @byteSwap(val);
 }
@@ -543,6 +918,115 @@ pub fn sub_overflow(a: anytype, b: anytype, result: *@TypeOf(a, b)) bool {
     return res[1] == 1;
 }
 
+pub inline fn sync_add_and_fetch(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwOrder(T, atomicMutPtr(T, ptr), .Add, val, .seq_cst);
+    return atomicApplyOp(T, old, .Add, val);
+}
+
+pub inline fn sync_and_and_fetch(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwOrder(T, atomicMutPtr(T, ptr), .And, val, .seq_cst);
+    return atomicApplyOp(T, old, .And, val);
+}
+
+pub inline fn sync_bool_compare_and_swap(ptr: anytype, oldval: anytype, newval: anytype) bool {
+    const T = AtomicElem(@TypeOf(ptr));
+    var expected = atomicCoerce(T, oldval);
+    const args: AtomicCmpXchgArgs(T) = .{
+        .ptr = atomicMutPtr(T, ptr),
+        .expected = &expected,
+        .desired = atomicCoerce(T, newval),
+        .is_weak = false,
+    };
+    return atomicCmpXchgOrder(T, &args, .seq_cst, .seq_cst);
+}
+
+pub inline fn sync_fetch_and_add(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwOrder(T, atomicMutPtr(T, ptr), .Add, val, .seq_cst);
+}
+
+pub inline fn sync_fetch_and_and(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwOrder(T, atomicMutPtr(T, ptr), .And, val, .seq_cst);
+}
+
+pub inline fn sync_fetch_and_nand(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwOrder(T, atomicMutPtr(T, ptr), .Nand, val, .seq_cst);
+}
+
+pub inline fn sync_fetch_and_or(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwOrder(T, atomicMutPtr(T, ptr), .Or, val, .seq_cst);
+}
+
+pub inline fn sync_fetch_and_sub(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwOrder(T, atomicMutPtr(T, ptr), .Sub, val, .seq_cst);
+}
+
+pub inline fn sync_fetch_and_xor(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicRmwOrder(T, atomicMutPtr(T, ptr), .Xor, val, .seq_cst);
+}
+
+pub inline fn sync_lock_release(ptr: anytype) void {
+    const T = AtomicElem(@TypeOf(ptr));
+    atomicStoreOrder(T, atomicMutPtr(T, ptr), atomicCoerce(T, @as(u8, 0)), .release);
+}
+
+pub inline fn sync_lock_test_and_set(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    return atomicXchgOrder(T, atomicMutPtr(T, ptr), atomicCoerce(T, val), .acquire);
+}
+
+pub inline fn sync_nand_and_fetch(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwOrder(T, atomicMutPtr(T, ptr), .Nand, val, .seq_cst);
+    return atomicApplyOp(T, old, .Nand, val);
+}
+
+pub inline fn sync_or_and_fetch(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwOrder(T, atomicMutPtr(T, ptr), .Or, val, .seq_cst);
+    return atomicApplyOp(T, old, .Or, val);
+}
+
+pub inline fn sync_sub_and_fetch(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwOrder(T, atomicMutPtr(T, ptr), .Sub, val, .seq_cst);
+    return atomicApplyOp(T, old, .Sub, val);
+}
+
+pub inline fn sync_synchronize() void {
+    atomic_thread_fence(atomic_order_seq_cst);
+}
+
+pub inline fn sync_val_compare_and_swap(
+    ptr: anytype,
+    oldval: anytype,
+    newval: anytype,
+) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    var expected = atomicCoerce(T, oldval);
+    const args: AtomicCmpXchgArgs(T) = .{
+        .ptr = atomicMutPtr(T, ptr),
+        .expected = &expected,
+        .desired = atomicCoerce(T, newval),
+        .is_weak = false,
+    };
+    _ = atomicCmpXchgOrder(T, &args, .seq_cst, .seq_cst);
+    return expected;
+}
+
+pub inline fn sync_xor_and_fetch(ptr: anytype, val: anytype) AtomicElem(@TypeOf(ptr)) {
+    const T = AtomicElem(@TypeOf(ptr));
+    const old = atomicRmwOrder(T, atomicMutPtr(T, ptr), .Xor, val, .seq_cst);
+    return atomicApplyOp(T, old, .Xor, val);
+}
+
 pub inline fn truncf(val: f32) f32 {
     return @trunc(val);
 }
@@ -553,4 +1037,382 @@ pub inline fn trunc(val: f64) f64 {
 
 pub inline fn @"unreachable"() noreturn {
     unreachable;
+}
+
+const atomic_order_relaxed: c_int = 0;
+const atomic_order_consume: c_int = 1;
+const atomic_order_acquire: c_int = 2;
+const atomic_order_release: c_int = 3;
+const atomic_order_acq_rel: c_int = 4;
+const atomic_order_seq_cst: c_int = 5;
+const atomic_order_mask: c_int = 0xFFFF;
+
+const CAtomicOrder = enum {
+    monotonic,
+    acquire,
+    release,
+    acq_rel,
+    seq_cst,
+};
+
+fn normalizeAtomicOrder(memorder: anytype) CAtomicOrder {
+    // Mask off GCC HLE hint bits in upper bits before mapping to C11 orderings.
+    const raw = atomicCoerceInt(c_int, memorder) & atomic_order_mask;
+    return switch (raw) {
+        atomic_order_relaxed => .monotonic,
+        atomic_order_consume, atomic_order_acquire => .acquire,
+        atomic_order_release => .release,
+        atomic_order_acq_rel => .acq_rel,
+        else => .seq_cst,
+    };
+}
+
+fn AtomicElem(comptime Ptr: type) type {
+    const ptr_type = switch (@typeInfo(Ptr)) {
+        .optional => |opt| opt.child,
+        .pointer => Ptr,
+        else => @compileError("expected pointer in atomic builtin, found " ++ @typeName(Ptr)),
+    };
+    return switch (@typeInfo(ptr_type)) {
+        .pointer => |ptr| blk: {
+            if (ptr.size == .slice) {
+                @compileError("expected non-slice pointer in atomic builtin, found " ++
+                    @typeName(Ptr));
+            }
+            break :blk ptr.child;
+        },
+        else => @compileError("expected pointer in atomic builtin, found " ++ @typeName(Ptr)),
+    };
+}
+
+fn atomicConstPtr(comptime T: type, ptr: anytype) *const T {
+    const non_opt = switch (@typeInfo(@TypeOf(ptr))) {
+        .optional => ptr.?,
+        .pointer => ptr,
+        else => @compileError("expected pointer in atomic builtin, found " ++
+            @typeName(@TypeOf(ptr))),
+    };
+    return @ptrCast(@alignCast(@volatileCast(non_opt)));
+}
+
+fn atomicMutPtr(comptime T: type, ptr: anytype) *T {
+    const non_opt = switch (@typeInfo(@TypeOf(ptr))) {
+        .optional => ptr.?,
+        .pointer => ptr,
+        else => @compileError("expected pointer in atomic builtin, found " ++
+            @typeName(@TypeOf(ptr))),
+    };
+    return @ptrCast(@alignCast(@volatileCast(non_opt)));
+}
+
+fn atomicPtrCast(comptime T: type, val: anytype) T {
+    const V = @TypeOf(val);
+    const v_is_opt = @typeInfo(V) == .optional;
+    const t_is_opt = @typeInfo(T) == .optional;
+    const v_ptr = if (v_is_opt)
+        @typeInfo(@typeInfo(V).optional.child).pointer
+    else
+        @typeInfo(V).pointer;
+    const T_NonOpt = if (t_is_opt) @typeInfo(T).optional.child else T;
+    const t_ptr = @typeInfo(T_NonOpt).pointer;
+
+    const non_null = if (v_is_opt)
+        (val orelse {
+            if (t_is_opt or t_ptr.size == .c) return null;
+            @panic("null pointer passed to non-nullable atomic pointer");
+        })
+    else blk: {
+        if (v_ptr.size == .c and val == null) {
+            if (t_is_opt or t_ptr.size == .c) return null;
+            @panic("null pointer passed to non-nullable atomic pointer");
+        }
+        break :blk val;
+    };
+
+    const p1 = if (v_ptr.attrs.@"const" and !t_ptr.attrs.@"const")
+        @constCast(non_null)
+    else
+        non_null;
+    const p2 = if (v_ptr.attrs.@"volatile" and !t_ptr.attrs.@"volatile")
+        @volatileCast(p1)
+    else
+        p1;
+    const casted: T_NonOpt = @ptrCast(@alignCast(p2));
+    return casted;
+}
+
+fn atomicCoerceInt(comptime T: type, val: anytype) T {
+    const V = @TypeOf(val);
+    if (V == T) return val;
+    const t_info = @typeInfo(T).int;
+    return switch (@typeInfo(V)) {
+        .comptime_int => blk: {
+            const Wide = if (val < 0) i128 else u128;
+            const wide: Wide = val;
+            const U = @Int(.unsigned, t_info.bits);
+            const truncated: U = @truncate(@as(u128, @bitCast(wide)));
+            break :blk @bitCast(truncated);
+        },
+        .bool => @intFromBool(val),
+        .int => |v_info| blk: {
+            if (t_info.bits == v_info.bits) break :blk @bitCast(val);
+            if (t_info.bits < v_info.bits) {
+                const U = @Int(.unsigned, t_info.bits);
+                const VU = @Int(.unsigned, v_info.bits);
+                const truncated: U = @truncate(@as(VU, @bitCast(val)));
+                break :blk @bitCast(truncated);
+            }
+            if (v_info.signedness == .signed) {
+                const S = @Int(.signed, t_info.bits);
+                break :blk @bitCast(@as(S, val));
+            }
+            const U = @Int(.unsigned, t_info.bits);
+            break :blk @bitCast(@as(U, val));
+        },
+        .pointer, .optional => atomicCoerceInt(T, @intFromPtr(val)),
+        .null => 0,
+        else => @as(T, val),
+    };
+}
+
+fn atomicCoercePtr(comptime T: type, val: anytype) T {
+    const V = @TypeOf(val);
+    return switch (@typeInfo(V)) {
+        .pointer, .optional => atomicPtrCast(T, val),
+        .@"fn" => atomicPtrCast(T, &val),
+        .null => blk: {
+            if (@typeInfo(T) == .optional or @typeInfo(T).pointer.size == .c) break :blk null;
+            @compileError("cannot coerce null to non-nullable pointer " ++ @typeName(T));
+        },
+        .int, .comptime_int => @ptrFromInt(atomicCoerceInt(usize, val)),
+        else => @as(T, val),
+    };
+}
+
+fn atomicCoerce(comptime T: type, val: anytype) T {
+    const V = @TypeOf(val);
+    if (V == T) return val;
+    return switch (@typeInfo(T)) {
+        .bool => switch (@typeInfo(V)) {
+            .bool => val,
+            .int, .comptime_int => val != 0,
+            .pointer, .optional => @intFromPtr(val) != 0,
+            .null => false,
+            else => @compileError("cannot coerce " ++ @typeName(V) ++ " to bool"),
+        },
+        .int => atomicCoerceInt(T, val),
+        .pointer => atomicCoercePtr(T, val),
+        .optional => |opt| switch (@typeInfo(opt.child)) {
+            .pointer => atomicCoercePtr(T, val),
+            else => @as(T, val),
+        },
+        else => @as(T, val),
+    };
+}
+
+fn AtomicBackingInt(comptime T: type) type {
+    const size = @sizeOf(T);
+    if (size == 0 or size > 16 or (size & (size - 1)) != 0) {
+        @compileError("atomic operation requires power-of-two type up to 16 bytes, found " ++
+            @typeName(T));
+    }
+    return @Int(.unsigned, size * 8);
+}
+
+/// Converts a value of type `T` into its unsigned backing integer without requiring
+/// `val` to be over-aligned to `@alignOf(AtomicBackingInt(T))`.
+fn atomicToInt(comptime T: type, val: T) AtomicBackingInt(T) {
+    var raw: AtomicBackingInt(T) = undefined;
+    @memcpy(std.mem.asBytes(&raw), std.mem.asBytes(&val));
+    return raw;
+}
+
+/// Converts an unsigned backing integer back into `T` without requiring over-alignment.
+fn atomicFromInt(comptime T: type, raw: AtomicBackingInt(T)) T {
+    var val: T = undefined;
+    @memcpy(std.mem.asBytes(&val), std.mem.asBytes(&raw));
+    return val;
+}
+
+fn isDirectlyAtomicType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int => |info| info.bits > 0 and info.bits <= 128 and
+            (info.bits & (info.bits - 1)) == 0 and @sizeOf(T) * 8 == info.bits,
+        // Exclude padded floats such as f80 whose bit size differs from their ABI size.
+        .float => @sizeOf(T) > 0 and @sizeOf(T) <= 16 and
+            (@sizeOf(T) & (@sizeOf(T) - 1)) == 0 and @sizeOf(T) * 8 == @bitSizeOf(T),
+        .bool, .@"enum", .pointer => true,
+        .optional => |opt| @typeInfo(opt.child) == .pointer,
+        .@"struct" => |s| s.layout == .@"bitpack" and @sizeOf(T) > 0 and @sizeOf(T) <= 16 and
+            (@sizeOf(T) & (@sizeOf(T) - 1)) == 0 and @sizeOf(T) * 8 == @bitSizeOf(T),
+        else => false,
+    };
+}
+
+fn atomicPtrAlign(comptime ptr: std.builtin.Type.Pointer) usize {
+    if (ptr.attrs.@"align") |a| return a;
+    if (ptr.child == anyopaque or @typeInfo(ptr.child) == .@"opaque") return 1;
+    return @alignOf(ptr.child);
+}
+
+fn atomicSizeLockFree(size: usize) bool {
+    return switch (size) {
+        1, 2, 4 => true,
+        8 => switch (builtin.cpu.arch) {
+            .x86 => std.Target.x86.featureSetHas(builtin.cpu.features, .cx8),
+            .arm, .armeb, .thumb, .thumbeb => std.Target.arm.featureSetHasAny(
+                builtin.cpu.features,
+                .{ .v6k, .v7 },
+            ),
+            else => @sizeOf(usize) >= 8,
+        },
+        16 => switch (builtin.cpu.arch) {
+            .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .cx16),
+            .aarch64, .aarch64be, .s390x => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn atomicLoadOrder(comptime T: type, ptr: *const T, comptime order: std.builtin.AtomicOrder) T {
+    if (comptime isDirectlyAtomicType(T)) {
+        return @atomicLoad(T, ptr, order);
+    }
+    const Int = AtomicBackingInt(T);
+    const raw = @atomicLoad(Int, @as(*const Int, @ptrCast(@alignCast(ptr))), order);
+    return atomicFromInt(T, raw);
+}
+
+fn atomicStoreOrder(
+    comptime T: type,
+    ptr: *T,
+    val: T,
+    comptime order: std.builtin.AtomicOrder,
+) void {
+    if (comptime isDirectlyAtomicType(T)) {
+        @atomicStore(T, ptr, val, order);
+        return;
+    }
+    const Int = AtomicBackingInt(T);
+    const raw = atomicToInt(T, val);
+    @atomicStore(Int, @as(*Int, @ptrCast(@alignCast(ptr))), raw, order);
+}
+
+fn atomicXchgOrder(
+    comptime T: type,
+    ptr: *T,
+    val: T,
+    comptime order: std.builtin.AtomicOrder,
+) T {
+    if (comptime isDirectlyAtomicType(T)) {
+        return @atomicRmw(T, ptr, .Xchg, val, order);
+    }
+    const Int = AtomicBackingInt(T);
+    const raw_in = atomicToInt(T, val);
+    const raw_out = @atomicRmw(Int, @as(*Int, @ptrCast(@alignCast(ptr))), .Xchg, raw_in, order);
+    return atomicFromInt(T, raw_out);
+}
+
+fn AtomicCmpXchgArgs(comptime T: type) type {
+    return struct {
+        ptr: *T,
+        expected: *T,
+        desired: T,
+        is_weak: bool,
+    };
+}
+
+fn atomicCmpXchgOrder(
+    comptime T: type,
+    args: *const AtomicCmpXchgArgs(T),
+    comptime succ: std.builtin.AtomicOrder,
+    comptime fail: std.builtin.AtomicOrder,
+) bool {
+    if (comptime isDirectlyAtomicType(T)) {
+        const res = if (args.is_weak)
+            @cmpxchgWeak(T, args.ptr, args.expected.*, args.desired, succ, fail)
+        else
+            @cmpxchgStrong(T, args.ptr, args.expected.*, args.desired, succ, fail);
+        if (res) |actual| {
+            args.expected.* = actual;
+            return false;
+        }
+        return true;
+    }
+    const Int = AtomicBackingInt(T);
+    const exp_raw = atomicToInt(T, args.expected.*);
+    const des_raw = atomicToInt(T, args.desired);
+    const int_ptr: *Int = @ptrCast(@alignCast(args.ptr));
+    const res = if (args.is_weak)
+        @cmpxchgWeak(Int, int_ptr, exp_raw, des_raw, succ, fail)
+    else
+        @cmpxchgStrong(Int, int_ptr, exp_raw, des_raw, succ, fail);
+    if (res) |actual_raw| {
+        args.expected.* = atomicFromInt(T, actual_raw);
+        return false;
+    }
+    return true;
+}
+
+fn atomicRmwOrder(
+    comptime T: type,
+    ptr: *T,
+    comptime op: std.builtin.AtomicRmwOp,
+    val: anytype,
+    comptime order: std.builtin.AtomicOrder,
+) T {
+    switch (@typeInfo(T)) {
+        // GCC and Clang treat pointer operands to __atomic_* and __sync_* RMW builtins as
+        // unscaled byte-address integers (unlike C11 <stdatomic.h> scaled pointer arithmetic).
+        .pointer, .optional => {
+            const rhs = atomicCoerceInt(usize, val);
+            const usize_ptr: *usize = @ptrCast(@alignCast(ptr));
+            const old_addr = @atomicRmw(usize, usize_ptr, op, rhs, order);
+            return @ptrFromInt(old_addr);
+        },
+        else => return @atomicRmw(T, ptr, op, atomicCoerce(T, val), order),
+    }
+}
+
+fn atomicRmwDispatch(
+    comptime T: type,
+    ptr: *T,
+    comptime op: std.builtin.AtomicRmwOp,
+    val: anytype,
+    memorder: anytype,
+) T {
+    return switch (normalizeAtomicOrder(memorder)) {
+        .monotonic => atomicRmwOrder(T, ptr, op, val, .monotonic),
+        .acquire => atomicRmwOrder(T, ptr, op, val, .acquire),
+        .release => atomicRmwOrder(T, ptr, op, val, .release),
+        .acq_rel => atomicRmwOrder(T, ptr, op, val, .acq_rel),
+        .seq_cst => atomicRmwOrder(T, ptr, op, val, .seq_cst),
+    };
+}
+
+fn atomicApplyIntOp(
+    comptime Int: type,
+    old: Int,
+    comptime op: std.builtin.AtomicRmwOp,
+    rhs: Int,
+) Int {
+    return switch (op) {
+        .Add => old +% rhs,
+        .Sub => old -% rhs,
+        .And => old & rhs,
+        .Or => old | rhs,
+        .Xor => old ^ rhs,
+        .Nand => ~(old & rhs),
+        else => @compileError("unsupported atomic RMW op"),
+    };
+}
+
+fn atomicApplyOp(comptime T: type, old: T, comptime op: std.builtin.AtomicRmwOp, val: anytype) T {
+    return switch (@typeInfo(T)) {
+        .pointer, .optional => @ptrFromInt(
+            atomicApplyIntOp(usize, @intFromPtr(old), op, atomicCoerceInt(usize, val)),
+        ),
+        else => atomicApplyIntOp(T, old, op, atomicCoerce(T, val)),
+    };
 }
