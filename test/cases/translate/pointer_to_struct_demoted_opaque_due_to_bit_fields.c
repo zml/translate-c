@@ -7,8 +7,8 @@ struct Bar {
 
 // translate
 //
-// pub const struct_Foo = opaque {};
-// 
+// pub const struct_Foo = extern struct {
+//
 // pub const struct_Bar = extern struct {
-//     foo: ?*struct_Foo,
+//     foo: [*c]struct_Foo,
 // };

@@ -1,5 +1,5 @@
 struct my_struct {
-    unsigned a: 1;
+    _Atomic int a;
 };
 void deref(struct my_struct *s) {
     *s;

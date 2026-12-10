@@ -1,5 +1,5 @@
 typedef struct {
-    int a : 2;
+    _Atomic int a;
 } Foo;
 
 int foo(Foo foo) {
