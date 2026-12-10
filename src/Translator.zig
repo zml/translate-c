@@ -2246,7 +2246,11 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
         },
         .decl_ref_expr => |decl_ref| try t.transDeclRefExpr(scope, decl_ref),
         .enumeration_ref => |enum_ref| try t.transDeclRefExpr(scope, enum_ref),
-        .addr_of_expr => |addr_of_expr| try ZigTag.address_of.create(t.arena, try t.transExpr(scope, addr_of_expr.operand, .usedAs(t, qt))),
+        .addr_of_expr => |addr_of_expr| res: {
+            const operand_qt = addr_of_expr.operand.qt(t.tree);
+            const operand = try t.transExpr(scope, addr_of_expr.operand, .usedAs(t, operand_qt));
+            break :res try ZigTag.address_of.create(t.arena, operand);
+        },
         .deref_expr => |deref_expr| res: {
             if (t.typeWasDemotedToOpaque(qt))
                 return t.fail(error.UnsupportedTranslation, deref_expr.op_tok, "cannot dereference opaque type", .{});
@@ -2254,7 +2258,8 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
             // Dereferencing a function pointer is a no-op.
             if (qt.is(t.comp, .func)) return t.transExpr(scope, deref_expr.operand, used);
 
-            break :res try ZigTag.deref.create(t.arena, try t.transExpr(scope, deref_expr.operand, .usedAs(t, qt)));
+            const operand = try t.transExpr(scope, deref_expr.operand, .used_non_bool);
+            break :res try ZigTag.deref.create(t.arena, operand);
         },
         .bool_not_expr => |bool_not_expr| try ZigTag.not.create(t.arena, try t.transExpr(scope, bool_not_expr.operand, .used_bool)),
         .bit_not_expr => |bit_not_expr| try ZigTag.bit_not.create(t.arena, try t.transExpr(scope, bit_not_expr.operand, .usedAs(t, qt))),
