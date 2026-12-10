@@ -719,7 +719,16 @@ fn transDecl(t: *Translator, scope: *Scope, decl: Node.Index) !void {
 
         .variable => |variable| {
             if (variable.definition != null) return;
-            try t.transVarDecl(scope, variable, decl);
+            // `transDecl` only runs at root scope where `transVarDecl` demotes failures
+            // via `failDecl` instead of returning `TransError` variants.
+            assert(scope.id == .root);
+            t.transVarDecl(scope, variable, decl) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                error.UnsupportedTranslation,
+                error.UnsupportedType,
+                error.SelfReferential,
+                => unreachable,
+            };
         },
         .static_assert => |static_assert| {
             try t.transStaticAssert(&t.global_scope.base, static_assert);
@@ -3043,7 +3052,12 @@ fn transFnDecl(t: *Translator, scope: *Scope, function: Node.Function, decl_node
     return t.addTopLevelDecl(fn_name, proto_node);
 }
 
-fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_node: Node.Index) Error!void {
+fn transVarDecl(
+    t: *Translator,
+    scope: *Scope,
+    variable: Node.Variable,
+    decl_node: Node.Index,
+) TransError!void {
     const base_name = t.tree.tokSlice(variable.name_tok);
     const toplevel = scope.id == .root;
     const bs: *Scope.Block = if (!toplevel) try scope.findBlockScope(t) else undefined;
@@ -3097,6 +3111,7 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
 
     const type_node = t.transType(scope, variable.qt, variable.name_tok) catch |err| switch (err) {
         error.UnsupportedType => {
+            if (!toplevel) return error.UnsupportedType;
             return t.failDecl(scope, variable.name_tok, name, "unable to translate variable declaration type", .{});
         },
         else => |e| return e,
@@ -3116,7 +3131,8 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
                     self_referential = true;
                     break :init .undefined_literal;
                 },
-                error.UnsupportedTranslation, error.UnsupportedType => {
+                error.UnsupportedTranslation, error.UnsupportedType => |e| {
+                    if (!toplevel) return e;
                     return t.failDecl(scope, variable.name_tok, name, "unable to resolve var init expr", .{});
                 },
                 else => |e| return e,
@@ -3185,12 +3201,15 @@ fn transVarDecl(t: *Translator, scope: *Scope, variable: Node.Variable, decl_nod
         }
         try scope.appendNode(node);
         if (self_referential) {
-            const deferred_init = t.transExpr(scope, variable.initializer.?, .coercedTo(t, variable.qt)) catch |err| switch (err) {
+            assert(!toplevel);
+            const deferred_init = t.transExpr(
+                scope,
+                variable.initializer.?,
+                .coercedTo(t, variable.qt),
+            ) catch |err| switch (err) {
                 error.SelfReferential => unreachable,
-                error.UnsupportedTranslation, error.UnsupportedType => {
-                    return t.failDecl(scope, variable.name_tok, name, "unable to resolve var init expr", .{});
-                },
-                else => |e| return e,
+                error.UnsupportedTranslation, error.UnsupportedType => |e| return e,
+                error.OutOfMemory => |e| return e,
             };
 
             const assign = try ZigTag.assign.create(t.arena, .{
