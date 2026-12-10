@@ -3966,9 +3966,7 @@ fn transStmt(t: *Translator, scope: *Scope, stmt: Node.Index) TransError!ZigNode
         .goto_stmt, .computed_goto_stmt, .labeled_stmt => {
             return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO goto", .{});
         },
-        .asm_stmt => {
-            return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO asm stmt", .{});
-        },
+        .asm_stmt => |asm_stmt| return t.transAsmStmt(scope, asm_stmt),
         .codegen_diagnostic => {
             // Could be translated as `if (true) @compileError(...)`, ignore for now.
             return t.fail(error.UnsupportedTranslation, stmt.tok(t.tree), "TODO codegen diagnostic", .{});
@@ -4204,6 +4202,746 @@ fn transForStmt(t: *Translator, scope: *Scope, for_stmt: Node.ForStmt) TransErro
     } else {
         return while_node;
     }
+}
+
+const AsmError = Error || error{UnsupportedTranslation};
+
+const AsmOperandKind = enum {
+    output,
+    input,
+};
+
+/// Normalizes a GCC/Clang inline-asm clobber string to a valid Zig `std.lang.assembly.Clobbers`
+/// field name, mapping `"cc"` to the target architecture's condition-code field.
+pub fn normalizeAsmClobber(arch: std.Target.Cpu.Arch, raw_clobber: []const u8) ?[]const u8 {
+    const trimmed = mem.trim(u8, raw_clobber, " \t");
+    const name = if (trimmed.len > 0 and trimmed[0] == '%') trimmed[1..] else trimmed;
+    if (name.len == 0) return null;
+    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return null;
+    for (name[1..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return null;
+    }
+    if (mem.eql(u8, name, "cc")) {
+        return switch (arch) {
+            .x86_16, .x86, .x86c16, .x86_64 => "cc",
+            .aarch64, .aarch64be => "nzcv",
+            .arm, .armeb, .thumb, .thumbeb => "cpsr",
+            .powerpc, .powerpcle, .powerpc64, .powerpc64le => "cr0",
+            .m68k => "ccr",
+            .avr => "flags",
+            else => null,
+        };
+    }
+    return name;
+}
+
+fn getAsmStringBytes(t: *const Translator, node: Node.Index) ?[]const u8 {
+    switch (node.get(t.tree)) {
+        .string_literal_expr => |lit| {
+            if (lit.kind != .ascii and lit.kind != .utf8) return null;
+        },
+        else => return null,
+    }
+    const val = t.tree.value_map.get(node) orelse return null;
+    const raw = switch (t.comp.interner.get(val.ref())) {
+        .bytes => |b| b,
+        else => return null,
+    };
+    return if (raw.len > 0 and raw[raw.len - 1] == 0) raw[0 .. raw.len - 1] else raw;
+}
+
+fn isBasicAsmStmt(t: *const Translator, asm_stmt: Node.AsmStmt) bool {
+    if (asm_stmt.outputs.len > 0 or asm_stmt.inputs.len > 0 or
+        asm_stmt.clobbers.len > 0 or asm_stmt.labels.len > 0)
+    {
+        return false;
+    }
+    const tok_ids = t.tree.tokens.items(.id);
+    var tok_i = asm_stmt.asm_str.tok(t.tree);
+    assert(tok_i < tok_ids.len);
+    while (tok_i < tok_ids.len and tok_ids[tok_i] == .string_literal) : (tok_i += 1) {}
+    return tok_i < tok_ids.len and tok_ids[tok_i] == .r_paren;
+}
+
+fn isAsmScalarType(t: *const Translator, qt: QualType) bool {
+    if (qt.hasIncompleteSize(t.comp)) return false;
+    return switch (qt.scalarKind(t.comp)) {
+        .bool, .@"enum", .int, .float, .pointer, .void_pointer, .nullptr_t => true,
+        .block_pointer, .complex_int, .complex_float, .none => false,
+    };
+}
+
+fn isAsmGprType(t: *const Translator, qt: QualType) bool {
+    if (qt.hasIncompleteSize(t.comp)) return false;
+    return switch (qt.scalarKind(t.comp)) {
+        .bool, .@"enum", .int, .pointer, .void_pointer, .nullptr_t => true,
+        .float, .block_pointer, .complex_int, .complex_float, .none => false,
+    };
+}
+
+fn mapX86FixedAsmRegister(arch: std.Target.Cpu.Arch, reg_char: u8, bits: u64) ?[]const u8 {
+    assert(arch == .x86 or arch == .x86_64);
+    assert(bits > 0);
+    return switch (reg_char) {
+        'a' => switch (bits) {
+            8 => "{al}",
+            16 => "{ax}",
+            32 => "{eax}",
+            64 => if (arch == .x86_64) "{rax}" else null,
+            else => null,
+        },
+        'b' => switch (bits) {
+            8 => "{bl}",
+            16 => "{bx}",
+            32 => "{ebx}",
+            64 => if (arch == .x86_64) "{rbx}" else null,
+            else => null,
+        },
+        'c' => switch (bits) {
+            8 => "{cl}",
+            16 => "{cx}",
+            32 => "{ecx}",
+            64 => if (arch == .x86_64) "{rcx}" else null,
+            else => null,
+        },
+        'd' => switch (bits) {
+            8 => "{dl}",
+            16 => "{dx}",
+            32 => "{edx}",
+            64 => if (arch == .x86_64) "{rdx}" else null,
+            else => null,
+        },
+        'S' => switch (bits) {
+            8 => if (arch == .x86_64) "{sil}" else null,
+            16 => "{si}",
+            32 => "{esi}",
+            64 => if (arch == .x86_64) "{rsi}" else null,
+            else => null,
+        },
+        'D' => switch (bits) {
+            8 => if (arch == .x86_64) "{dil}" else null,
+            16 => "{di}",
+            32 => "{edi}",
+            64 => if (arch == .x86_64) "{rdi}" else null,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+const AsmConstraintPrefix = struct {
+    buf: [2]u8,
+    len: u8,
+    body: []const u8,
+};
+
+fn parseAsmConstraintPrefix(
+    trimmed: []const u8,
+    kind: AsmOperandKind,
+) ?AsmConstraintPrefix {
+    assert(trimmed.len > 0);
+    var res: AsmConstraintPrefix = .{ .buf = undefined, .len = 0, .body = "" };
+    var i: usize = 0;
+    if (kind == .output) {
+        if (trimmed[i] != '=' and trimmed[i] != '+') return null;
+        res.buf[0] = trimmed[i];
+        res.len = 1;
+        i += 1;
+        var has_earlyclobber = false;
+        while (i < trimmed.len) : (i += 1) {
+            if (trimmed[i] == '&') {
+                if (has_earlyclobber) return null;
+                has_earlyclobber = true;
+                res.buf[res.len] = '&';
+                res.len += 1;
+            } else if (trimmed[i] != '%') {
+                break;
+            }
+        }
+    } else if (trimmed[i] == '%') {
+        i += 1;
+    }
+    res.body = trimmed[i..];
+    if (res.body.len == 0) return null;
+    assert(res.len <= res.buf.len);
+    return res;
+}
+
+fn translateAsmConstraint(
+    t: *Translator,
+    raw_constraint: []const u8,
+    kind: AsmOperandKind,
+    op_qt: QualType,
+    out_constraints: []const []const u8,
+) AsmError![]const u8 {
+    const trimmed = mem.trim(u8, raw_constraint, " \t");
+    if (trimmed.len == 0) return error.UnsupportedTranslation;
+
+    const prefix = parseAsmConstraintPrefix(trimmed, kind) orelse
+        return error.UnsupportedTranslation;
+    const body = prefix.body;
+    const arch = t.comp.target.cpu.arch;
+    const mapped_body: []const u8 = blk: {
+        if (mem.eql(u8, body, "r")) {
+            if (!t.isAsmScalarType(op_qt)) return error.UnsupportedTranslation;
+            break :blk "r";
+        }
+        if (kind == .input and (mem.eql(u8, body, "i") or mem.eql(u8, body, "n"))) {
+            if (!t.isAsmScalarType(op_qt)) return error.UnsupportedTranslation;
+            break :blk body;
+        }
+        if (kind == .input and arch.isAarch64() and mem.eql(u8, body, "rZ")) {
+            if (!t.isAsmScalarType(op_qt)) return error.UnsupportedTranslation;
+            break :blk "r";
+        }
+        // Tied input operand referring to a write-only output by canonical decimal index.
+        if (kind == .input and (body.len == 1 or body[0] != '0')) {
+            if (std.fmt.parseUnsigned(u32, body, 10)) |idx| {
+                if (idx < out_constraints.len) {
+                    const out_c = out_constraints[idx];
+                    if (out_c.len == 0 or out_c[0] == '+') return error.UnsupportedTranslation;
+                    break :blk body;
+                }
+            } else |_| {}
+        }
+        if (body.len == 1 and (arch == .x86 or arch == .x86_64) and t.isAsmGprType(op_qt)) {
+            const bits = op_qt.bitSizeof(t.comp);
+            if (bits > 0) {
+                if (mapX86FixedAsmRegister(arch, body[0], bits)) |rn| break :blk rn;
+            }
+        }
+        return error.UnsupportedTranslation;
+    };
+
+    return std.fmt.allocPrint(t.arena, "{s}{s}", .{ prefix.buf[0..prefix.len], mapped_body });
+}
+
+fn hasAsmOpName(op_names: []const []const u8, sym: []const u8) bool {
+    assert(sym.len > 0);
+    for (op_names) |name| {
+        if (mem.eql(u8, name, sym)) return true;
+    }
+    return false;
+}
+
+fn parseAsmOpIndex(
+    raw: []const u8,
+    start: usize,
+    op_count: usize,
+) ?struct { idx: u32, end: usize } {
+    assert(start < raw.len);
+    assert(std.ascii.isDigit(raw[start]));
+    var end = start;
+    while (end < raw.len and std.ascii.isDigit(raw[end])) : (end += 1) {}
+    const idx = std.fmt.parseUnsigned(u32, raw[start..end], 10) catch return null;
+    if (idx >= op_count) return null;
+    return .{ .idx = idx, .end = end };
+}
+
+fn appendAsmNamedRef(
+    gpa: mem.Allocator,
+    out: *std.ArrayList(u8),
+    name: []const u8,
+    modifier: ?u8,
+) mem.Allocator.Error!void {
+    assert(name.len > 0);
+    try out.appendSlice(gpa, "%[");
+    try out.appendSlice(gpa, name);
+    if (modifier) |mod| {
+        try out.append(gpa, ':');
+        try out.append(gpa, mod);
+    }
+    try out.append(gpa, ']');
+}
+
+fn rewriteAsmOperandRef(
+    gpa: mem.Allocator,
+    out: *std.ArrayList(u8),
+    raw_template: []const u8,
+    ref_start: usize,
+    modifier: ?u8,
+    op_names: []const []const u8,
+) AsmError!usize {
+    assert(ref_start < raw_template.len);
+    assert(op_names.len > 0);
+    const ch = raw_template[ref_start];
+    if (ch == '[') {
+        const close = mem.indexOfScalarPos(u8, raw_template, ref_start + 1, ']') orelse
+            return error.UnsupportedTranslation;
+        const sym = raw_template[ref_start + 1 .. close];
+        if (sym.len == 0 or !hasAsmOpName(op_names, sym)) return error.UnsupportedTranslation;
+        try appendAsmNamedRef(gpa, out, sym, modifier);
+        return close + 1;
+    }
+    if (std.ascii.isDigit(ch)) {
+        const parsed = parseAsmOpIndex(raw_template, ref_start, op_names.len) orelse
+            return error.UnsupportedTranslation;
+        try appendAsmNamedRef(gpa, out, op_names[parsed.idx], modifier);
+        return parsed.end;
+    }
+    return error.UnsupportedTranslation;
+}
+
+fn rewriteAsmTemplate(
+    t: *Translator,
+    raw_template: []const u8,
+    op_names: []const []const u8,
+    is_basic_asm: bool,
+) AsmError![]const u8 {
+    assert(!is_basic_asm or op_names.len == 0);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.gpa);
+    try out.ensureUnusedCapacity(t.gpa, raw_template.len);
+
+    var i: usize = 0;
+    while (i < raw_template.len) {
+        if (raw_template[i] != '%') {
+            try out.append(t.gpa, raw_template[i]);
+            i += 1;
+            continue;
+        }
+        // C basic asm treats `%` literally, whereas Zig always requires `%%` for a literal `%`.
+        if (is_basic_asm) {
+            try out.appendSlice(t.gpa, "%%");
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= raw_template.len) return error.UnsupportedTranslation;
+        const next = raw_template[i + 1];
+        if (next == '%') {
+            try out.appendSlice(t.gpa, "%%");
+            i += 2;
+            continue;
+        }
+        if (op_names.len == 0) return error.UnsupportedTranslation;
+
+        if (std.ascii.isAlphabetic(next)) {
+            if (i + 2 >= raw_template.len) return error.UnsupportedTranslation;
+            i = try rewriteAsmOperandRef(t.gpa, &out, raw_template, i + 2, next, op_names);
+        } else {
+            i = try rewriteAsmOperandRef(t.gpa, &out, raw_template, i + 1, null, op_names);
+        }
+    }
+
+    return t.arena.dupe(u8, out.items);
+}
+
+fn collectAsmOpNames(t: *Translator, asm_stmt: Node.AsmStmt) TransError![]const []const u8 {
+    const total_ops = asm_stmt.outputs.len + asm_stmt.inputs.len;
+    const op_names = try t.arena.alloc([]const u8, total_ops);
+    if (total_ops == 0) return op_names;
+
+    var used_op_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer used_op_names.deinit(t.gpa);
+
+    for (asm_stmt.outputs) |out| {
+        if (out.name != 0) {
+            const name = t.tree.tokSlice(out.name);
+            const gop = try used_op_names.getOrPut(t.gpa, name);
+            if (gop.found_existing) {
+                return t.fail(
+                    error.UnsupportedTranslation,
+                    out.name,
+                    "duplicate asm operand name '{s}'",
+                    .{name},
+                );
+            }
+        }
+    }
+    for (asm_stmt.inputs) |inp| {
+        if (inp.name != 0) {
+            const name = t.tree.tokSlice(inp.name);
+            const gop = try used_op_names.getOrPut(t.gpa, name);
+            if (gop.found_existing) {
+                return t.fail(
+                    error.UnsupportedTranslation,
+                    inp.name,
+                    "duplicate asm operand name '{s}'",
+                    .{name},
+                );
+            }
+        }
+    }
+
+    var op_name_counter: u32 = 0;
+    for (asm_stmt.outputs, 0..) |out, idx| {
+        op_names[idx] = if (out.name != 0)
+            t.tree.tokSlice(out.name)
+        else
+            try t.nextUniqueName(&used_op_names, "op", &op_name_counter);
+    }
+    for (asm_stmt.inputs, 0..) |inp, idx| {
+        op_names[asm_stmt.outputs.len + idx] = if (inp.name != 0)
+            t.tree.tokSlice(inp.name)
+        else
+            try t.nextUniqueName(&used_op_names, "op", &op_name_counter);
+    }
+    return op_names;
+}
+
+fn collectAsmClobbers(t: *Translator, asm_stmt: Node.AsmStmt) TransError![]const []const u8 {
+    if (asm_stmt.clobbers.len == 0) return &.{};
+
+    var clobbers: std.ArrayList([]const u8) = .empty;
+    defer clobbers.deinit(t.gpa);
+    var seen_clobbers: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_clobbers.deinit(t.gpa);
+
+    const arch = t.comp.target.cpu.arch;
+    for (asm_stmt.clobbers) |clobber_node| {
+        const raw_clobber = t.getAsmStringBytes(clobber_node) orelse {
+            return t.fail(
+                error.UnsupportedTranslation,
+                clobber_node.tok(t.tree),
+                "TODO unsupported asm clobber",
+                .{},
+            );
+        };
+        const clobber_name = normalizeAsmClobber(arch, raw_clobber) orelse {
+            return t.fail(
+                error.UnsupportedTranslation,
+                clobber_node.tok(t.tree),
+                "TODO unsupported asm clobber '{s}'",
+                .{raw_clobber},
+            );
+        };
+        const gop = try seen_clobbers.getOrPut(t.gpa, clobber_name);
+        if (!gop.found_existing) {
+            try clobbers.append(t.gpa, try t.arena.dupe(u8, clobber_name));
+        }
+    }
+    return t.arena.dupe([]const u8, clobbers.items);
+}
+
+fn translateAsmConstraints(
+    t: *Translator,
+    asm_stmt: Node.AsmStmt,
+) TransError!struct { out: []const []const u8, in: []const []const u8 } {
+    const out_constraints = try t.arena.alloc([]const u8, asm_stmt.outputs.len);
+    for (asm_stmt.outputs, out_constraints) |out, *c_out| {
+        const raw_c = t.getAsmStringBytes(out.constraint) orelse {
+            return t.fail(
+                error.UnsupportedTranslation,
+                out.constraint.tok(t.tree),
+                "TODO unsupported asm constraint",
+                .{},
+            );
+        };
+        c_out.* = t.translateAsmConstraint(raw_c, .output, out.expr.qt(t.tree), &.{}) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.UnsupportedTranslation => t.fail(
+                    error.UnsupportedTranslation,
+                    out.constraint.tok(t.tree),
+                    "TODO unsupported asm constraint '{s}'",
+                    .{raw_c},
+                ),
+            };
+        };
+    }
+
+    const in_constraints = try t.arena.alloc([]const u8, asm_stmt.inputs.len);
+    for (asm_stmt.inputs, in_constraints) |inp, *c_in| {
+        const raw_c = t.getAsmStringBytes(inp.constraint) orelse {
+            return t.fail(
+                error.UnsupportedTranslation,
+                inp.constraint.tok(t.tree),
+                "TODO unsupported asm constraint",
+                .{},
+            );
+        };
+        c_in.* = t.translateAsmConstraint(
+            raw_c,
+            .input,
+            inp.expr.qt(t.tree),
+            out_constraints,
+        ) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.UnsupportedTranslation => t.fail(
+                    error.UnsupportedTranslation,
+                    inp.constraint.tok(t.tree),
+                    "TODO unsupported asm constraint '{s}'",
+                    .{raw_c},
+                ),
+            };
+        };
+    }
+
+    assert(out_constraints.len == asm_stmt.outputs.len);
+    assert(in_constraints.len == asm_stmt.inputs.len);
+    return .{ .out = out_constraints, .in = in_constraints };
+}
+
+fn isVectorElementAccess(t: *const Translator, node: Node.Index) bool {
+    const access, _ = t.unparenNode(node, .array_access_expr) orelse return false;
+    return access.base.qt(t.tree).is(t.comp, .vector);
+}
+
+const AsmBlockBuildArgs = struct {
+    asm_stmt: Node.AsmStmt,
+    op_names: []const []const u8,
+    out_constraints: []const []const u8,
+    out_expr_nodes: []const ZigNode,
+    zig_inputs: []const ast.Payload.Asm.Input,
+    clobbers: []const []const u8,
+    template_lit: ZigNode,
+    is_volatile: bool,
+};
+
+const AsmWriteback = struct {
+    ref_ident: ZigNode,
+    tmp_ident: ZigNode,
+};
+
+fn createAsmTempOutput(
+    t: *Translator,
+    block_scope: *Scope.Block,
+    out: Node.AsmStmt.Operand,
+    expr_node: ZigNode,
+    c_out: []const u8,
+) TransError!struct { tmp_name: []const u8, wb: AsmWriteback } {
+    assert(expr_node.tag() != .identifier);
+    assert(c_out.len > 0);
+
+    const ref_name = try block_scope.reserveMangledName("asm_ref");
+    const ref_decl = try ZigTag.var_simple.create(t.arena, .{
+        .name = ref_name,
+        .init = try ZigTag.address_of.create(t.arena, expr_node),
+    });
+    try block_scope.statements.append(t.gpa, ref_decl);
+
+    const ref_ident = try ZigTag.identifier.create(t.arena, ref_name);
+    const tmp_name = try block_scope.reserveMangledName("asm_out");
+    const out_ty = try t.transType(
+        &block_scope.base,
+        out.expr.qt(t.tree),
+        out.expr.tok(t.tree),
+    );
+    const tmp_init: ZigNode = if (c_out[0] == '+')
+        try ZigTag.deref.create(t.arena, ref_ident)
+    else
+        .undefined_literal;
+    const tmp_decl = try ZigTag.var_decl.create(t.arena, .{
+        .is_pub = false,
+        .is_const = false,
+        .is_extern = false,
+        .is_export = false,
+        .is_threadlocal = false,
+        .alignment = null,
+        .linksection_string = null,
+        .name = tmp_name,
+        .type = out_ty,
+        .init = tmp_init,
+    });
+    try block_scope.statements.append(t.gpa, tmp_decl);
+
+    return .{
+        .tmp_name = tmp_name,
+        .wb = .{
+            .ref_ident = ref_ident,
+            .tmp_ident = try ZigTag.identifier.create(t.arena, tmp_name),
+        },
+    };
+}
+
+fn buildAsmWithTempOutputs(
+    t: *Translator,
+    scope: *Scope,
+    args: *const AsmBlockBuildArgs,
+) TransError!ZigNode {
+    const outputs = args.asm_stmt.outputs;
+    assert(outputs.len > 0);
+    assert(outputs.len == args.out_constraints.len);
+    assert(outputs.len == args.out_expr_nodes.len);
+
+    // Evaluate non-identifier output addresses once before the asm runs, store asm outputs
+    // into local temporaries, and write them back through the saved pointers afterwards.
+    var block_scope = try Scope.Block.init(t, scope, false);
+    defer block_scope.deinit();
+
+    const zig_outputs = try t.arena.alloc(ast.Payload.Asm.Output, outputs.len);
+    const writebacks = try t.gpa.alloc(?AsmWriteback, outputs.len);
+    defer t.gpa.free(writebacks);
+
+    for (outputs, args.out_expr_nodes, args.out_constraints, zig_outputs, writebacks, 0..) |
+        out,
+        expr_node,
+        c_out,
+        *zig_out,
+        *wb,
+        idx,
+    | {
+        if (expr_node.tag() == .identifier) {
+            zig_out.* = .{
+                .symbolic_name = args.op_names[idx],
+                .constraint = c_out,
+                .ident = expr_node.castTag(.identifier).?.data,
+            };
+            wb.* = null;
+            continue;
+        }
+        const temp = try t.createAsmTempOutput(&block_scope, out, expr_node, c_out);
+        zig_out.* = .{
+            .symbolic_name = args.op_names[idx],
+            .constraint = c_out,
+            .ident = temp.tmp_name,
+        };
+        wb.* = temp.wb;
+    }
+
+    const asm_node = try ZigTag.@"asm".create(t.arena, .{
+        .is_volatile = args.is_volatile,
+        .template = args.template_lit,
+        .outputs = zig_outputs,
+        .inputs = args.zig_inputs,
+        .clobbers = args.clobbers,
+    });
+    try block_scope.statements.append(t.gpa, asm_node);
+
+    for (writebacks) |maybe_wb| {
+        const wb = maybe_wb orelse continue;
+        const lhs = try ZigTag.deref.create(t.arena, wb.ref_ident);
+        try block_scope.statements.append(t.gpa, try t.createBinOpNode(.assign, lhs, wb.tmp_ident));
+    }
+    return block_scope.complete();
+}
+
+fn translateAsmOutputs(
+    t: *Translator,
+    scope: *Scope,
+    outputs: []const Node.AsmStmt.Operand,
+) TransError!struct { nodes: []const ZigNode, need_block: bool } {
+    const out_expr_nodes = try t.arena.alloc(ZigNode, outputs.len);
+    var need_block = false;
+    for (outputs, out_expr_nodes) |out, *expr_node| {
+        if ((try t.unwrapBitfieldAccess(scope, out.expr)) != null) {
+            return t.fail(
+                error.UnsupportedTranslation,
+                out.expr.tok(t.tree),
+                "TODO bitfield asm output",
+                .{},
+            );
+        }
+        if (t.isRecordBackedVectorExpr(out.expr) or t.isVectorElementAccess(out.expr)) {
+            return t.fail(
+                error.UnsupportedTranslation,
+                out.expr.tok(t.tree),
+                "TODO vector asm output",
+                .{},
+            );
+        }
+        expr_node.* = try t.transExpr(scope, out.expr, .usedAs(t, out.expr.qt(t.tree)));
+        if (expr_node.tag() != .identifier) need_block = true;
+    }
+    return .{ .nodes = out_expr_nodes, .need_block = need_block };
+}
+
+fn translateAsmInputs(
+    t: *Translator,
+    scope: *Scope,
+    inputs: []const Node.AsmStmt.Operand,
+    in_constraints: []const []const u8,
+    op_names: []const []const u8,
+    output_count: usize,
+) TransError![]const ast.Payload.Asm.Input {
+    assert(inputs.len == in_constraints.len);
+    assert(output_count + inputs.len == op_names.len);
+    const zig_inputs = try t.arena.alloc(ast.Payload.Asm.Input, inputs.len);
+    for (inputs, in_constraints, zig_inputs, 0..) |inp, c_in, *zig_in, idx| {
+        zig_in.* = .{
+            .symbolic_name = op_names[output_count + idx],
+            .constraint = c_in,
+            .expr = try t.transExpr(scope, inp.expr, .usedAs(t, inp.expr.qt(t.tree))),
+        };
+    }
+    return zig_inputs;
+}
+
+fn buildAsmDirect(t: *Translator, args: *const AsmBlockBuildArgs) Error!ZigNode {
+    const outputs = args.asm_stmt.outputs;
+    assert(outputs.len == args.out_constraints.len);
+    assert(outputs.len == args.out_expr_nodes.len);
+    const zig_outputs = try t.arena.alloc(ast.Payload.Asm.Output, outputs.len);
+    for (
+        args.out_expr_nodes,
+        args.out_constraints,
+        zig_outputs,
+        0..,
+    ) |expr_node, c_out, *zig_out, idx| {
+        zig_out.* = .{
+            .symbolic_name = args.op_names[idx],
+            .constraint = c_out,
+            .ident = expr_node.castTag(.identifier).?.data,
+        };
+    }
+    return ZigTag.@"asm".create(t.arena, .{
+        .is_volatile = args.is_volatile,
+        .template = args.template_lit,
+        .outputs = zig_outputs,
+        .inputs = args.zig_inputs,
+        .clobbers = args.clobbers,
+    });
+}
+
+fn transAsmStmt(t: *Translator, scope: *Scope, asm_stmt: Node.AsmStmt) TransError!ZigNode {
+    if (asm_stmt.quals.goto or asm_stmt.labels.len > 0) {
+        return t.fail(error.UnsupportedTranslation, asm_stmt.asm_tok, "TODO asm goto", .{});
+    }
+
+    const raw_template = t.getAsmStringBytes(asm_stmt.asm_str) orelse {
+        return t.fail(
+            error.UnsupportedTranslation,
+            asm_stmt.asm_str.tok(t.tree),
+            "TODO non-literal asm template",
+            .{},
+        );
+    };
+
+    const op_names = try t.collectAsmOpNames(asm_stmt);
+    const is_basic = t.isBasicAsmStmt(asm_stmt);
+    const rewritten_template = t.rewriteAsmTemplate(raw_template, op_names, is_basic) catch |err| {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnsupportedTranslation => t.fail(
+                error.UnsupportedTranslation,
+                asm_stmt.asm_str.tok(t.tree),
+                "TODO unsupported asm template",
+                .{},
+            ),
+        };
+    };
+
+    const clobbers = try t.collectAsmClobbers(asm_stmt);
+    const constraints = try t.translateAsmConstraints(asm_stmt);
+    const outs = try t.translateAsmOutputs(scope, asm_stmt.outputs);
+    const zig_inputs = try t.translateAsmInputs(
+        scope,
+        asm_stmt.inputs,
+        constraints.in,
+        op_names,
+        asm_stmt.outputs.len,
+    );
+
+    const template_lit = try ZigTag.string_literal.create(
+        t.arena,
+        try std.fmt.allocPrint(t.arena, "\"{f}\"", .{std.zig.fmtString(rewritten_template)}),
+    );
+    // In GCC/Clang, asm statements with no output operands are implicitly volatile.
+    const build_args: AsmBlockBuildArgs = .{
+        .asm_stmt = asm_stmt,
+        .op_names = op_names,
+        .out_constraints = constraints.out,
+        .out_expr_nodes = outs.nodes,
+        .zig_inputs = zig_inputs,
+        .clobbers = clobbers,
+        .template_lit = template_lit,
+        .is_volatile = asm_stmt.quals.@"volatile" or asm_stmt.outputs.len == 0,
+    };
+    return if (outs.need_block)
+        t.buildAsmWithTempOutputs(scope, &build_args)
+    else
+        t.buildAsmDirect(&build_args);
 }
 
 fn transSwitch(t: *Translator, scope: *Scope, switch_stmt: Node.SwitchStmt) TransError!ZigNode {

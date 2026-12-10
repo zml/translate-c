@@ -261,6 +261,7 @@ pub const Node = extern union {
         builtin_ref,
 
         asm_simple,
+        @"asm",
 
         negate,
         negate_wrap,
@@ -477,6 +478,7 @@ pub const Node = extern union {
                 .helper_call => Payload.HelperCall,
                 .helper_ref => Payload.HelperRef,
                 .root_ref => Payload.RootRef,
+                .@"asm" => Payload.Asm,
             };
         }
 
@@ -895,6 +897,29 @@ pub const Payload = struct {
         base: Payload,
         data: []const u8,
     };
+
+    pub const Asm = struct {
+        base: Payload,
+        data: struct {
+            is_volatile: bool,
+            template: Node,
+            outputs: []const Output,
+            inputs: []const Input,
+            clobbers: []const []const u8,
+        },
+
+        pub const Output = struct {
+            symbolic_name: []const u8,
+            constraint: []const u8,
+            ident: []const u8,
+        };
+
+        pub const Input = struct {
+            symbolic_name: []const u8,
+            constraint: []const u8,
+            expr: Node,
+        };
+    };
 };
 
 /// Converts the nodes into a Zig Ast.
@@ -1220,6 +1245,7 @@ fn renderNode(c: *Context, node: Node) Allocator.Error!NodeIndex {
                 } },
             });
         },
+        .@"asm" => return renderAsm(c, node),
         .type => {
             const payload = node.castTag(.type).?.data;
             return c.addNode(.{
@@ -2717,6 +2743,7 @@ fn renderNodeGrouped(c: *Context, node: Node) !NodeIndex {
         .@"comptime",
         .@"defer",
         .asm_simple,
+        .@"asm",
         .while_true,
         .if_not_break,
         .switch_else,
@@ -2802,6 +2829,143 @@ fn renderStdImport(c: *Context, parts: []const []const u8) !NodeIndex {
         access_chain = try renderFieldAccess(c, access_chain, part);
     }
     return access_chain;
+}
+
+fn renderAsmOperandPrefix(
+    c: *Context,
+    symbolic_name: []const u8,
+    constraint: []const u8,
+) Allocator.Error!TokenIndex {
+    assert(symbolic_name.len > 0);
+    _ = try c.addToken(.l_bracket, "[");
+    const sym = try c.addIdentifier(symbolic_name);
+    _ = try c.addToken(.r_bracket, "]");
+    _ = try c.addTokenFmt(.string_literal, "\"{f}\"", .{std.zig.fmtString(constraint)});
+    _ = try c.addToken(.l_paren, "(");
+    return sym;
+}
+
+fn renderAsmOutput(c: *Context, out: Payload.Asm.Output) Allocator.Error!NodeIndex {
+    assert(out.ident.len > 0);
+    const sym = try renderAsmOperandPrefix(c, out.symbolic_name, out.constraint);
+    _ = try c.addIdentifier(out.ident);
+    const rparen = try c.addToken(.r_paren, ")");
+    _ = try c.addToken(.comma, ",");
+    return c.addNode(.{
+        .tag = .asm_output,
+        .main_token = sym,
+        .data = .{ .opt_node_and_token = .{ .none, rparen } },
+    });
+}
+
+fn renderAsmInput(c: *Context, inp: Payload.Asm.Input) Allocator.Error!NodeIndex {
+    const sym = try renderAsmOperandPrefix(c, inp.symbolic_name, inp.constraint);
+    const expr = try renderNode(c, inp.expr);
+    const rparen = try c.addToken(.r_paren, ")");
+    _ = try c.addToken(.comma, ",");
+    return c.addNode(.{
+        .tag = .asm_input,
+        .main_token = sym,
+        .data = .{ .node_and_token = .{ expr, rparen } },
+    });
+}
+
+fn renderAsm(c: *Context, node: Node) Allocator.Error!NodeIndex {
+    assert(node.tag() == .@"asm");
+    const payload = node.castTag(.@"asm").?.data;
+    assert(payload.template.tag() == .string_literal);
+
+    const asm_token = try c.addToken(.keyword_asm, "asm");
+    if (payload.is_volatile) _ = try c.addToken(.keyword_volatile, "volatile");
+    _ = try c.addToken(.l_paren, "(");
+    const template = try renderNode(c, payload.template);
+
+    const has_operands =
+        payload.outputs.len > 0 or payload.inputs.len > 0 or payload.clobbers.len > 0;
+    if (!has_operands) {
+        return c.addNode(.{
+            .tag = .asm_simple,
+            .main_token = asm_token,
+            .data = .{ .node_and_token = .{ template, try c.addToken(.r_paren, ")") } },
+        });
+    }
+
+    var items: std.ArrayList(NodeIndex) = .empty;
+    defer items.deinit(c.gpa);
+    try items.ensureTotalCapacity(c.gpa, payload.outputs.len + payload.inputs.len);
+
+    _ = try c.addToken(.colon, ":");
+    for (payload.outputs) |out| items.appendAssumeCapacity(try renderAsmOutput(c, out));
+
+    var clobbers_node: std.zig.Ast.Node.OptionalIndex = .none;
+    if (payload.inputs.len > 0 or payload.clobbers.len > 0) {
+        _ = try c.addToken(.colon, ":");
+        for (payload.inputs) |inp| items.appendAssumeCapacity(try renderAsmInput(c, inp));
+        if (payload.clobbers.len > 0) {
+            clobbers_node = (try renderAsmClobbers(c, payload.clobbers)).toOptional();
+        }
+    }
+
+    assert(items.items.len == payload.outputs.len + payload.inputs.len);
+    const rparen = try c.addToken(.r_paren, ")");
+    const span = try c.listToSpan(items.items);
+    const extra = try c.addExtra(std.zig.Ast.Node.Asm{
+        .items_start = span.start,
+        .items_end = span.end,
+        .clobbers = clobbers_node,
+        .rparen = rparen,
+    });
+    return c.addNode(.{
+        .tag = .@"asm",
+        .main_token = asm_token,
+        .data = .{ .node_and_extra = .{ template, extra } },
+    });
+}
+
+fn renderAsmClobbers(c: *Context, clobbers: []const []const u8) Allocator.Error!NodeIndex {
+    assert(clobbers.len > 0);
+    _ = try c.addToken(.colon, ":");
+    _ = try c.addToken(.period, ".");
+    const l_brace = try c.addToken(.l_brace, "{");
+
+    const clobber_inits = try c.gpa.alloc(NodeIndex, clobbers.len);
+    defer c.gpa.free(clobber_inits);
+
+    for (clobbers, clobber_inits) |clobber, *init_node| {
+        assert(clobber.len > 0);
+        _ = try c.addToken(.period, ".");
+        _ = try c.addIdentifier(clobber);
+        _ = try c.addToken(.equal, "=");
+        init_node.* = try c.addNode(.{
+            .tag = .identifier,
+            .main_token = try c.addToken(.identifier, "true"),
+            .data = undefined,
+        });
+        if (clobbers.len > 1) _ = try c.addToken(.comma, ",");
+    }
+    _ = try c.addToken(.r_brace, "}");
+
+    return switch (clobber_inits.len) {
+        0 => unreachable,
+        1 => c.addNode(.{
+            .tag = .struct_init_dot_two,
+            .main_token = l_brace,
+            .data = .{ .opt_node_and_opt_node = .{ clobber_inits[0].toOptional(), .none } },
+        }),
+        2 => c.addNode(.{
+            .tag = .struct_init_dot_two_comma,
+            .main_token = l_brace,
+            .data = .{ .opt_node_and_opt_node = .{
+                clobber_inits[0].toOptional(),
+                clobber_inits[1].toOptional(),
+            } },
+        }),
+        else => c.addNode(.{
+            .tag = .struct_init_dot_comma,
+            .main_token = l_brace,
+            .data = .{ .extra_range = try c.listToSpan(clobber_inits) },
+        }),
+    };
 }
 
 fn renderCall(c: *Context, lhs: NodeIndex, args: []const Node) !NodeIndex {
@@ -3352,4 +3516,96 @@ test "render empty container_init_dot" {
     defer gpa.free(rendered);
 
     try std.testing.expectEqualStrings("pub const empty = .{};\n", rendered);
+}
+
+test "render inline asm with simple and clobber forms" {
+    const gpa = std.testing.allocator;
+
+    var arena_instance = std.heap.ArenaAllocator.init(gpa);
+    defer arena_instance.deinit();
+
+    const arena = arena_instance.allocator();
+
+    const nop_str = try Node.Tag.string_literal.create(arena, "\"nop\"");
+    const empty_str = try Node.Tag.string_literal.create(arena, "\"\"");
+    const clob1 = [_][]const u8{"memory"};
+    const clob2 = [_][]const u8{ "memory", "cc" };
+    const clob3 = [_][]const u8{ "memory", "cc", "rax" };
+
+    var stmts = [_]Node{
+        try Node.Tag.@"asm".create(arena, .{
+            .is_volatile = true,
+            .template = nop_str,
+            .outputs = &.{},
+            .inputs = &.{},
+            .clobbers = &.{},
+        }),
+        try Node.Tag.@"asm".create(arena, .{
+            .is_volatile = true,
+            .template = empty_str,
+            .outputs = &.{},
+            .inputs = &.{},
+            .clobbers = &clob1,
+        }),
+        try Node.Tag.@"asm".create(arena, .{
+            .is_volatile = true,
+            .template = empty_str,
+            .outputs = &.{},
+            .inputs = &.{},
+            .clobbers = &clob2,
+        }),
+        try Node.Tag.@"asm".create(arena, .{
+            .is_volatile = true,
+            .template = empty_str,
+            .outputs = &.{},
+            .inputs = &.{},
+            .clobbers = &clob3,
+        }),
+    };
+
+    const nodes = [_]Node{
+        try Node.Tag.func.create(arena, .{
+            .is_pub = true,
+            .is_extern = false,
+            .is_export = false,
+            .is_inline = false,
+            .name = "f",
+            .linksection_string = null,
+            .explicit_callconv = null,
+            .params = &.{},
+            .return_type = .void_type,
+            .body = try Node.Tag.block.create(arena, .{
+                .label = null,
+                .stmts = &stmts,
+            }),
+            .alignment = null,
+            .is_var_args = false,
+        }),
+    };
+
+    var tree = try render(gpa, &nodes);
+    defer tree.deinit(gpa);
+    defer gpa.free(tree.source);
+
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+
+    const rendered = try tree.renderAlloc(gpa);
+    defer gpa.free(rendered);
+
+    try std.testing.expectEqualStrings(
+        \\pub fn f() void {
+        \\    asm volatile ("nop");
+        \\    asm volatile ("" ::: .{ .memory = true });
+        \\    asm volatile ("" ::: .{
+        \\        .memory = true,
+        \\        .cc = true,
+        \\    });
+        \\    asm volatile ("" ::: .{
+        \\        .memory = true,
+        \\        .cc = true,
+        \\        .rax = true,
+        \\    });
+        \\}
+        \\
+    , rendered);
 }
