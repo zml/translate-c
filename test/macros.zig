@@ -192,3 +192,11 @@ test "condexpr macro" {
 test "int constant promotion to too large type" {
     try expectEqual(@as(c_int, 0xF000), macros.in_macro());
 }
+
+test "inline asm barrier macros" {
+    macros.COMPILER_BARRIER();
+    macros.DIRECT_BARRIER();
+    macros.IMPLICIT_VOLATILE_BARRIER();
+    macros.ESCAPED_ASM_BARRIER();
+    macros.BARRIER_WRAPPER();
+}

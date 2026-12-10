@@ -81,16 +81,11 @@ pub fn transFnMacro(mt: *MacroTranslator) ParseError!void {
 
     // #define FOO(x)
     if (mt.peek() == .eof) {
-        try block_scope.statements.append(mt.t.gpa, .return_void);
+        return mt.finishVoidFnMacro(&block_scope, fn_params, .return_void);
+    }
 
-        const fn_decl = try ZigTag.pub_inline_fn.create(mt.t.arena, .{
-            .name = mt.name,
-            .params = fn_params,
-            .return_type = .void,
-            .body = try block_scope.complete(),
-        });
-        try mt.t.addTopLevelDecl(mt.name, fn_decl);
-        return;
+    if (try mt.tryParseAsmMacroStmt()) |asm_node| {
+        return mt.finishVoidFnMacro(&block_scope, fn_params, asm_node);
     }
 
     const expr = try mt.parseCExpr(scope);
@@ -127,6 +122,173 @@ pub fn transFnMacro(mt: *MacroTranslator) ParseError!void {
         .body = try block_scope.complete(),
     });
     try mt.t.addTopLevelDecl(mt.name, fn_decl);
+}
+
+fn finishVoidFnMacro(
+    mt: *MacroTranslator,
+    block_scope: *Scope.Block,
+    fn_params: []ast.Payload.Param,
+    stmt: ZigNode,
+) Error!void {
+    assert(mt.name.len > 0);
+    assert(fn_params.len == mt.macro.params.len);
+    try block_scope.statements.append(mt.t.gpa, stmt);
+    const fn_decl = try ZigTag.pub_inline_fn.create(mt.t.arena, .{
+        .name = mt.name,
+        .params = fn_params,
+        .return_type = .void,
+        .body = try block_scope.complete(),
+    });
+    try mt.t.addTopLevelDecl(mt.name, fn_decl);
+}
+
+fn tryParseAsmMacroStmt(mt: *MacroTranslator) Error!?ZigNode {
+    const saved_i = mt.i;
+    const result = mt.parseAsmMacroStmt() catch |err| {
+        mt.i = saved_i;
+        return err;
+    };
+    if (result == null) mt.i = saved_i;
+    return result;
+}
+
+fn isValidAsmMacroTemplateSlice(inner: []const u8) bool {
+    var idx: usize = 0;
+    while (idx < inner.len) {
+        const ch = inner[idx];
+        if (ch == '\\') {
+            if (idx + 1 >= inner.len) return false;
+            // Only accept backslash escapes with identical meaning in C and Zig string literals.
+            switch (inner[idx + 1]) {
+                '\\', '"', '\'', 'n', 'r', 't' => idx += 2,
+                else => return false,
+            }
+            continue;
+        }
+        // Bail on '%' template operands, unescaped quotes, or non-printable bytes.
+        if (ch == '%' or ch == '"' or ch < 0x20 or ch >= 0x7f) return false;
+        idx += 1;
+    }
+    return true;
+}
+
+fn parseAsmMacroTemplate(mt: *MacroTranslator, template_buf: *std.ArrayList(u8)) Error!bool {
+    assert(template_buf.items.len == 0);
+    try template_buf.append(mt.t.gpa, '"');
+
+    var saw_template = false;
+    while (mt.i < mt.tokens.len and mt.peek() == .string_literal) {
+        const raw = mt.tokSlice();
+        if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return false;
+        const inner = raw[1 .. raw.len - 1];
+        if (!isValidAsmMacroTemplateSlice(inner)) return false;
+        try template_buf.appendSlice(mt.t.gpa, inner);
+        saw_template = true;
+        mt.i += 1;
+    }
+    if (!saw_template) return false;
+    try template_buf.append(mt.t.gpa, '"');
+    assert(template_buf.items.len >= 2);
+    return true;
+}
+
+fn parseAsmMacroClobbers(
+    mt: *MacroTranslator,
+    colon_count: u32,
+    clobbers: *std.ArrayList([]const u8),
+) Error!bool {
+    assert(clobbers.items.len == 0);
+    if (mt.peek() == .r_paren) return colon_count <= 3;
+    if (colon_count != 3) return false;
+
+    var seen_clobbers: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_clobbers.deinit(mt.t.gpa);
+
+    const arch = mt.t.comp.target.cpu.arch;
+    while (mt.i < mt.tokens.len) {
+        if (mt.peek() != .string_literal) return false;
+        const raw = mt.tokSlice();
+        mt.i += 1;
+        if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return false;
+        const clobber_name = Translator.normalizeAsmClobber(arch, raw[1 .. raw.len - 1]) orelse
+            return false;
+        const gop = try seen_clobbers.getOrPut(mt.t.gpa, clobber_name);
+        if (!gop.found_existing) try clobbers.append(mt.t.gpa, clobber_name);
+        if (!mt.eat(.comma)) break;
+    }
+    return clobbers.items.len > 0;
+}
+
+fn eatDoWhileZeroTail(mt: *MacroTranslator) bool {
+    if (!mt.eat(.semicolon)) return false;
+    if (!mt.eat(.r_brace)) return false;
+    if (!mt.eat(.keyword_while)) return false;
+    if (!mt.eat(.l_paren)) return false;
+    if (mt.peek() != .pp_num) return false;
+    if (!mem.eql(u8, mt.tokSlice(), "0")) return false;
+    mt.i += 1;
+    return mt.eat(.r_paren);
+}
+
+fn parseAsmMacroStmt(mt: *MacroTranslator) Error!?ZigNode {
+    const is_do_while = mt.eat(.keyword_do);
+    if (is_do_while and !mt.eat(.l_brace)) return null;
+
+    switch (mt.peek()) {
+        .keyword_asm, .keyword_asm1, .keyword_asm2 => mt.i += 1,
+        else => return null,
+    }
+    switch (mt.peek()) {
+        .keyword_volatile, .keyword_volatile1, .keyword_volatile2 => mt.i += 1,
+        else => {},
+    }
+    if (!mt.eat(.l_paren)) return null;
+
+    var template_buf: std.ArrayList(u8) = .empty;
+    defer template_buf.deinit(mt.t.gpa);
+
+    if (!try mt.parseAsmMacroTemplate(&template_buf)) return null;
+
+    // Only clobber-only inline asm (no output/input operands) is supported in macros.
+    var colon_count: u32 = 0;
+    while (mt.i < mt.tokens.len) {
+        if (mt.eat(.colon)) {
+            colon_count += 1;
+        } else if (mt.eat(.colon_colon)) {
+            colon_count += 2;
+        } else break;
+    }
+
+    var clobbers: std.ArrayList([]const u8) = .empty;
+    defer clobbers.deinit(mt.t.gpa);
+
+    if (!try mt.parseAsmMacroClobbers(colon_count, &clobbers)) return null;
+    if (!mt.eat(.r_paren)) return null;
+
+    if (is_do_while) {
+        if (!mt.eatDoWhileZeroTail()) return null;
+    } else {
+        _ = mt.eat(.semicolon);
+    }
+    if (mt.peek() != .eof) return null;
+
+    // Allocate into the arena only after full validation so backtracks never leak arena memory.
+    const duped_clobbers = try mt.t.arena.alloc([]const u8, clobbers.items.len);
+    for (clobbers.items, duped_clobbers) |name, *slot| {
+        slot.* = try mt.t.arena.dupe(u8, name);
+    }
+    const template_node = try ZigTag.string_literal.create(
+        mt.t.arena,
+        try mt.t.arena.dupe(u8, template_buf.items),
+    );
+    // In GCC/Clang, inline asm with no output operands is implicitly volatile.
+    return try ZigTag.@"asm".create(mt.t.arena, .{
+        .is_volatile = true,
+        .template = template_node,
+        .outputs = &.{},
+        .inputs = &.{},
+        .clobbers = duped_clobbers,
+    });
 }
 
 pub fn transMacro(mt: *MacroTranslator) ParseError!void {

@@ -108,3 +108,9 @@ int too_short(unsigned short i) {
 
 #define in_macro() \
 	too_short(0xF000)
+
+#define COMPILER_BARRIER() do { __asm__ __volatile__("" : : : "memory"); } while (0)
+#define DIRECT_BARRIER() __asm__ __volatile__("" ::: "memory")
+#define IMPLICIT_VOLATILE_BARRIER() __asm__("" ::: "memory")
+#define ESCAPED_ASM_BARRIER() __asm__ __volatile__("nop\n\t" ::: "memory")
+#define BARRIER_WRAPPER() COMPILER_BARRIER()
