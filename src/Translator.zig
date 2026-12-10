@@ -5455,6 +5455,94 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
     });
 }
 
+const QualFlags = struct {
+    @"const": bool = false,
+    @"volatile": bool = false,
+
+    fn merge(self: *QualFlags, qt: QualType) void {
+        self.@"const" = self.@"const" or qt.@"const";
+        self.@"volatile" = self.@"volatile" or qt.@"volatile";
+    }
+};
+
+/// Computes effective const/volatile qualifiers of an lvalue expression,
+/// propagating qualifiers from enclosing qualified structs/unions and arrays
+/// when Aro's member access node only preserves the field's own qualifiers.
+fn lvalQualifiers(t: *const Translator, node: Node.Index) QualFlags {
+    assert(t.tree.nodes.len > 0);
+    var cur = node;
+    var res: QualFlags = .{};
+    for (0..t.tree.nodes.len) |_| {
+        var elem_qt = cur.qt(t.tree);
+        res.merge(elem_qt);
+        while (elem_qt.get(t.comp, .array)) |arr| {
+            elem_qt = arr.elem;
+            res.merge(elem_qt);
+        }
+        switch (cur.get(t.tree)) {
+            .paren_expr => |un| cur = un.operand,
+            .member_access_expr => |ma| cur = ma.base,
+            .member_access_ptr_expr => |ma| {
+                if (ma.base.qt(t.tree).get(t.comp, .pointer)) |ptr| res.merge(ptr.child);
+                if (t.unparenNode(ma.base, .addr_of_expr)) |pair| {
+                    cur = pair[0].operand;
+                    continue;
+                }
+                break;
+            },
+            .array_access_expr => |aa| {
+                if (aa.base.qt(t.tree).get(t.comp, .pointer)) |ptr| {
+                    res.merge(ptr.child);
+                    if (t.unparenNode(aa.base, .cast)) |pair| {
+                        if (pair[0].kind == .array_to_pointer) {
+                            cur = pair[0].operand;
+                            continue;
+                        }
+                    }
+                    if (t.unparenNode(aa.base, .addr_of_expr)) |pair| {
+                        cur = pair[0].operand;
+                        continue;
+                    }
+                    break;
+                }
+                cur = aa.base;
+            },
+            .deref_expr => |d| {
+                if (d.operand.qt(t.tree).get(t.comp, .pointer)) |ptr| res.merge(ptr.child);
+                if (t.unparenNode(d.operand, .cast)) |pair| {
+                    if (pair[0].kind == .array_to_pointer) {
+                        cur = pair[0].operand;
+                        continue;
+                    }
+                }
+                if (t.unparenNode(d.operand, .addr_of_expr)) |pair| {
+                    cur = pair[0].operand;
+                    continue;
+                }
+                break;
+            },
+            else => break,
+        }
+    } else unreachable;
+    return res;
+}
+
+fn castAwayQualifiers(
+    t: *Translator,
+    node: ZigNode,
+    src: QualFlags,
+    dest_elem: QualType,
+) Error!ZigNode {
+    var res = node;
+    if (src.@"const" and !dest_elem.@"const") {
+        res = try ZigTag.const_cast.create(t.arena, res);
+    }
+    if (src.@"volatile" and !dest_elem.@"volatile") {
+        res = try ZigTag.volatile_cast.create(t.arena, res);
+    }
+    return res;
+}
+
 fn transCastExpr(
     t: *Translator,
     scope: *Scope,
@@ -5470,6 +5558,18 @@ fn transCastExpr(
                 // A no-op cast adds qualifiers which matters when translating
                 // string literals which are non-const in C but const in Zig.
                 return t.transCastExpr(scope, operand.cast, cast.qt, used);
+            }
+            if (dest_qt.get(t.comp, .pointer)) |dest_ptr| {
+                if (t.unparenNode(cast.operand, .addr_of_expr)) |pair| {
+                    const lval_quals = t.lvalQualifiers(pair[0].operand);
+                    const drops_qual = (lval_quals.@"const" and !dest_ptr.child.@"const") or
+                        (lval_quals.@"volatile" and !dest_ptr.child.@"volatile");
+                    if (drops_qual) {
+                        const sub = try t.transExpr(scope, cast.operand, .used_non_bool);
+                        const casted = try t.castAwayQualifiers(sub, lval_quals, dest_ptr.child);
+                        return t.finishExpr(dest_qt, used, casted);
+                    }
+                }
             }
             return t.transExpr(scope, cast.operand, used);
         },
@@ -5547,7 +5647,8 @@ fn transCastExpr(
             }
 
             const sub_expr_node = try t.transExpr(scope, cast.operand, .usedAs(t, dest_qt));
-            const ref = try ZigTag.address_of.create(t.arena, sub_expr_node);
+            const raw_ref = try ZigTag.address_of.create(t.arena, sub_expr_node);
+            const ref = try t.castAwayQualifiers(raw_ref, t.lvalQualifiers(cast.operand), child_qt);
             const align_cast = try ZigTag.align_cast.create(t.arena, ref);
             break :array_to_pointer try ZigTag.ptr_cast.create(t.arena, align_cast);
         },
@@ -5637,12 +5738,13 @@ fn transCastExpr(
 
                 const src_elem = src_pointer.child;
                 const dest_elem = dest_ptr.child;
-                if ((src_elem.@"const" or src_elem.is(t.comp, .func)) and !dest_elem.@"const") {
-                    casted = try ZigTag.const_cast.create(t.arena, casted);
-                }
-                if (src_elem.@"volatile" and !dest_elem.@"volatile") {
-                    casted = try ZigTag.volatile_cast.create(t.arena, casted);
-                }
+                var src_quals: QualFlags = if (t.unparenNode(cast.operand, .addr_of_expr)) |pair|
+                    t.lvalQualifiers(pair[0].operand)
+                else
+                    .{};
+                src_quals.merge(src_elem);
+                src_quals.@"const" = src_quals.@"const" or src_elem.is(t.comp, .func);
+                casted = try t.castAwayQualifiers(casted, src_quals, dest_elem);
                 break :bitcast casted;
             };
 
@@ -6326,15 +6428,16 @@ fn transVectorFieldAddrOf(
     qt: QualType,
 ) TransError!ZigNode {
     assert(qt.isPointer(t.comp));
-    const quals = t.findVectorRecordFieldBase(addr_of_expr.operand).?;
+    assert(t.isRecordBackedVectorExpr(addr_of_expr.operand));
+    const quals = t.lvalQualifiers(addr_of_expr.operand);
     const backing = try t.transRecordBackedVectorBacking(scope, addr_of_expr.operand);
     const addr = try ZigTag.address_of.create(t.arena, backing);
     const elem_qt = qt.childType(t.comp);
     const elem_ty = try t.transType(scope, elem_qt, addr_of_expr.op_tok);
     const ptr_ty = try ZigTag.c_pointer.create(t.arena, .{
         .elem_type = elem_ty,
-        .is_const = elem_qt.@"const" or quals.is_const,
-        .is_volatile = elem_qt.@"volatile" or quals.is_volatile,
+        .is_const = elem_qt.@"const" or quals.@"const",
+        .is_volatile = elem_qt.@"volatile" or quals.@"volatile",
         .is_allowzero = false,
     });
     const aligned = try ZigTag.align_cast.create(t.arena, addr);
