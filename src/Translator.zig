@@ -2295,6 +2295,9 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
             break :res try t.transBinExpr(scope, mod_expr, .mod);
         },
         .add_expr => |add_expr| res: {
+            if (t.isVoidPtr(qt)) {
+                break :res try t.transVoidPtrArithmetic(scope, add_expr, .add);
+            }
             // `ptr + idx` and `idx + ptr` -> ptr + @as(usize, @bitCast(@as(isize, @intCast(idx))))
             const lhs_qt = add_expr.lhs.qt(t.tree);
             const rhs_qt = add_expr.rhs.qt(t.tree);
@@ -2311,6 +2314,9 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
             }
         },
         .sub_expr => |sub_expr| res: {
+            if (t.isVoidPtr(qt)) {
+                break :res try t.transVoidPtrArithmetic(scope, sub_expr, .sub);
+            }
             // `ptr - idx` -> ptr - @as(usize, @bitCast(@as(isize, @intCast(idx))))
             const lhs_qt = sub_expr.lhs.qt(t.tree);
             const rhs_qt = sub_expr.rhs.qt(t.tree);
@@ -3062,6 +3068,7 @@ fn transCompoundAssignSimple(t: *Translator, scope: *Scope, lhs_dummy_opt: ?ZigN
         else => {},
     }
     const lhs_ptr = assign.qt.isPointer(t.comp);
+    if (t.isVoidPtr(assign.qt)) return null;
 
     const bin, const op: ZigTag, const cast: enum { none, shift, usize } = switch (assign_rhs) {
         .add_expr => |bin| .{
@@ -3191,26 +3198,61 @@ fn transVectorIndexAssign(
     return try block_scope.complete();
 }
 
+const PtrArithOp = enum { add, sub };
+const IncDecPosition = enum { pre, post };
+const IncDecKind = enum { inc, dec };
+
+fn isVoidPtr(t: *const Translator, qt: QualType) bool {
+    return qt.isPointer(t.comp) and qt.childType(t.comp).is(t.comp, .void);
+}
+
+fn createIncDecEffect(
+    t: *Translator,
+    scope: *Scope,
+    un: Node.Unary,
+    ref_deref: ZigNode,
+    kind: IncDecKind,
+    op: ZigTag,
+    is_void_ptr: bool,
+) TransError!ZigNode {
+    if (is_void_ptr) {
+        const arith_op: PtrArithOp = switch (kind) {
+            .inc => .add,
+            .dec => .sub,
+        };
+        const stepped = try t.createVoidPtrStep(scope, .{
+            .ptr_qt = un.qt,
+            .source_loc = un.op_tok,
+            .ptr_node = ref_deref,
+            .offset_usize = .one_literal,
+            .op = arith_op,
+        });
+        return t.createBinOpNode(.assign, ref_deref, stepped);
+    }
+    return t.createBinOpNode(op, ref_deref, .one_literal);
+}
+
 fn transIncDecExpr(
     t: *Translator,
     scope: *Scope,
     un: Node.Unary,
-    position: enum { pre, post },
-    kind: enum { inc, dec },
+    position: IncDecPosition,
+    kind: IncDecKind,
     used: ResultUsed,
 ) !ZigNode {
+    const is_void_ptr = t.isVoidPtr(un.qt);
     const is_wrapping = t.typeHasWrappingOverflow(un.qt);
     const op: ZigTag = switch (kind) {
         .inc => if (is_wrapping) .add_wrap_assign else .add_assign,
         .dec => if (is_wrapping) .sub_wrap_assign else .sub_assign,
     };
 
-    if (used == .unused) {
+    if (used == .unused and !is_void_ptr) {
         const operand = try t.transExpr(scope, un.operand, .usedAs(t, un.qt));
         return try t.createBinOpNode(op, operand, .one_literal);
     }
 
-    var block_scope = try Scope.Block.init(t, scope, true);
+    var block_scope = try Scope.Block.init(t, scope, used != .unused);
     defer block_scope.deinit();
 
     const ref = try block_scope.reserveMangledName("ref");
@@ -3221,7 +3263,19 @@ fn transIncDecExpr(
 
     const ref_ident = try ZigTag.identifier.create(t.arena, ref);
     const ref_deref = try ZigTag.deref.create(t.arena, ref_ident);
-    const effect = try t.createBinOpNode(op, ref_deref, .one_literal);
+    const effect = try t.createIncDecEffect(
+        &block_scope.base,
+        un,
+        ref_deref,
+        kind,
+        op,
+        is_void_ptr,
+    );
+
+    if (used == .unused) {
+        try block_scope.statements.append(t.gpa, effect);
+        return try block_scope.complete();
+    }
 
     switch (position) {
         .pre => {
@@ -3287,6 +3341,82 @@ fn transPtrDiffExpr(t: *Translator, scope: *Scope, bin: Node.Binary) TransError!
         // So, just return the value in byte units, mirroring the behavior of this language extension as implemented by GCC and Clang.
         return bitcast;
     }
+}
+
+fn createVoidPtrStep(
+    t: *Translator,
+    scope: *Scope,
+    args: struct {
+        ptr_qt: QualType,
+        source_loc: TokenIndex,
+        ptr_node: ZigNode,
+        offset_usize: ZigNode,
+        op: PtrArithOp,
+    },
+) TransError!ZigNode {
+    assert(args.ptr_qt.isPointer(t.comp));
+    const child_qt = args.ptr_qt.childType(t.comp);
+    assert(child_qt.is(t.comp, .void));
+
+    const byte_ptr_ty = try ZigTag.c_pointer.create(t.arena, .{
+        .elem_type = .u8,
+        .is_const = child_qt.@"const",
+        .is_volatile = child_qt.@"volatile",
+        .is_allowzero = false,
+    });
+    const byte_ptr = try ZigTag.as.create(t.arena, .{
+        .lhs = byte_ptr_ty,
+        .rhs = try ZigTag.ptr_cast.create(t.arena, args.ptr_node),
+    });
+    const op_tag: ZigTag = switch (args.op) {
+        .add => .add,
+        .sub => .sub,
+    };
+    const arith = try t.createBinOpNode(op_tag, byte_ptr, args.offset_usize);
+    const res_ty = try t.transType(scope, args.ptr_qt, args.source_loc);
+    return try ZigTag.as.create(t.arena, .{
+        .lhs = res_ty,
+        .rhs = try ZigTag.ptr_cast.create(t.arena, arith),
+    });
+}
+
+/// GNU extension: arithmetic on `void *` treats `sizeof(void) == 1`.
+fn transVoidPtrArithmetic(
+    t: *Translator,
+    scope: *Scope,
+    bin: Node.Binary,
+    op: PtrArithOp,
+) TransError!ZigNode {
+    assert(t.isVoidPtr(bin.qt));
+    const swap_operands = op == .add and !bin.lhs.qt(t.tree).isPointer(t.comp);
+    const ptr_expr = if (swap_operands) bin.rhs else bin.lhs;
+    const idx_expr = if (swap_operands) bin.lhs else bin.rhs;
+    assert(ptr_expr.qt(t.tree).isPointer(t.comp));
+
+    const ptr_node = try t.transExpr(scope, ptr_expr, .used_non_bool);
+    const idx_node = try t.transExpr(scope, idx_expr, .used_non_bool);
+    const idx_qt = idx_expr.qt(t.tree);
+    const idx_sign = t.signedness(idx_qt).?;
+    const offset_usize = if (idx_qt.is(t.comp, .bool))
+        try ZigTag.as.create(t.arena, .{
+            .lhs = .usize,
+            .rhs = try ZigTag.int_from_bool.create(t.arena, idx_node),
+        })
+    else if (idx_sign == .signed)
+        try t.usizeCastForWrappingPtrArithmetic(idx_node)
+    else
+        try ZigTag.as.create(t.arena, .{
+            .lhs = .usize,
+            .rhs = try ZigTag.int_cast.create(t.arena, idx_node),
+        });
+
+    return t.createVoidPtrStep(scope, .{
+        .ptr_qt = bin.qt,
+        .source_loc = bin.op_tok,
+        .ptr_node = ptr_node,
+        .offset_usize = offset_usize,
+        .op = op,
+    });
 }
 
 /// Translate an arithmetic expression with a pointer operand and a signed-integer operand.
