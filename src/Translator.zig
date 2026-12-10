@@ -708,6 +708,16 @@ fn transRecordDecl(t: *Translator, scope: *Scope, record_qt: QualType) Error!voi
                     if (field_index != record_ty.fields.len - 1 and container_kind != .@"union") break :flexible;
                     const array_ty = field.qt.get(t.comp, .array) orelse break :flexible;
                     if (!t.isFlexibleArrayLen(array_ty.len)) break :flexible;
+                    if (t.fieldContainsVector(array_ty.elem)) {
+                        try t.opaque_demotes.put(t.gpa, base.qt, {});
+                        try t.warn(
+                            scope,
+                            field.name_tok,
+                            "{s} demoted to opaque type - flexible array member of vectors {s}",
+                            .{ container_kind_name, field_name },
+                        );
+                        break :init .opaque_literal;
+                    }
 
                     const elem_type = t.transType(scope, array_ty.elem, field_loc) catch |err| switch (err) {
                         error.UnsupportedType => break :flexible,
@@ -728,7 +738,11 @@ fn transRecordDecl(t: *Translator, scope: *Scope, record_qt: QualType) Error!voi
                     break :field_type backing_array;
                 }
 
-                break :field_type t.transType(scope, field.qt, field_loc) catch |err| switch (err) {
+                break :field_type t.transRecordFieldType(
+                    scope,
+                    field.qt,
+                    field_loc,
+                ) catch |err| switch (err) {
                     error.UnsupportedType => {
                         try t.opaque_demotes.put(t.gpa, base.qt, {});
                         try t.warn(scope, field.name_tok, "{s} demoted to opaque type - unable to translate type of field {s}", .{
@@ -1405,6 +1419,78 @@ fn transType(t: *Translator, scope: *Scope, qt: QualType, source_loc: TokenIndex
     }
 }
 
+fn largestPow2Dividing(n: u64) u64 {
+    assert(n > 0);
+    return n & (~n +% 1);
+}
+
+/// Lower a record field's C type to a Zig type allowed inside `extern struct` / `extern union`.
+/// Zig forbids `@Vector` inside extern records, so vector fields (and arrays of vectors) are
+/// stored as `[N]Elem` arrays with the exact ABI alignment from Aro's record layout.
+fn transRecordFieldType(
+    t: *Translator,
+    scope: *Scope,
+    qt: QualType,
+    source_loc: TokenIndex,
+) TypeError!ZigNode {
+    if (!t.fieldContainsVector(qt)) {
+        return t.transType(scope, qt, source_loc);
+    }
+
+    const max_array_depth = 64;
+    var dims: [max_array_depth]u64 = undefined;
+    var depth: u32 = 0;
+    var cur = qt;
+    for (0..max_array_depth) |_| {
+        const array_ty = cur.get(t.comp, .array) orelse break;
+        switch (array_ty.len) {
+            .fixed, .static => |len| {
+                dims[depth] = len;
+                depth += 1;
+                cur = array_ty.elem;
+            },
+            else => return t.transType(scope, qt, source_loc),
+        }
+    }
+    const vector_ty = cur.get(t.comp, .vector) orelse {
+        return t.transType(scope, qt, source_loc);
+    };
+    assert(vector_ty.len > 0);
+
+    const elem_type = try t.transType(scope, vector_ty.elem, source_loc);
+    var result = try ZigTag.array_type.create(t.arena, .{
+        .len = vector_ty.len,
+        .elem_type = elem_type,
+    });
+    while (depth > 0) {
+        depth -= 1;
+        result = try ZigTag.array_type.create(t.arena, .{
+            .len = dims[depth],
+            .elem_type = result,
+        });
+    }
+    return result;
+}
+
+fn fieldContainsVector(t: *const Translator, qt: QualType) bool {
+    return t.unwrapArrayElem(qt).is(t.comp, .vector);
+}
+
+/// Returns the natural Zig alignment (in bytes) of the Zig type emitted for a record field.
+/// For vector fields stored as `[N]Elem`, Zig's natural alignment is `@alignOf(Elem)` rather
+/// than the vector's C alignment. Unwraps typedef/attributed wrappers because Zig type aliases
+/// cannot carry alignment attributes.
+fn zigNaturalAlignOfField(t: *const Translator, qt: QualType) u64 {
+    const elem = t.unwrapArrayElem(qt);
+    const align_bytes = if (elem.get(t.comp, .vector)) |vector_ty|
+        vector_ty.elem.alignof(t.comp)
+    else
+        elem.base(t.comp).qt.alignof(t.comp);
+    assert(align_bytes > 0);
+    assert(std.math.isPowerOfTwo(align_bytes));
+    return align_bytes;
+}
+
 /// Look ahead through the fields of the record to determine what the alignment of the record
 /// would be without any align/packed/etc. attributes. This helps us determine whether or not
 /// the fields with 0 offset need an `align` qualifier. Strictly speaking, we could just
@@ -1415,8 +1501,10 @@ fn headFieldAlignment(t: *Translator, record_decl: aro.Type.Record) ?u32 {
     const parent_ptr_alignment_bits = record_decl.layout.?.pointer_alignment_bits;
     const parent_ptr_alignment = parent_ptr_alignment_bits / bits_per_byte;
     var max_field_alignment_bits: u64 = 0;
-    for (record_decl.fields) |field|
-        max_field_alignment_bits = @max(max_field_alignment_bits, bits_per_byte * field.qt.alignof(t.comp));
+    for (record_decl.fields) |field| {
+        const nat_bits = bits_per_byte * t.zigNaturalAlignOfField(field.qt);
+        max_field_alignment_bits = @max(max_field_alignment_bits, nat_bits);
+    }
     if (max_field_alignment_bits != parent_ptr_alignment_bits) {
         return parent_ptr_alignment;
     } else {
@@ -1459,7 +1547,7 @@ fn alignmentForField(t: *Translator, record_decl: aro.Type.Record, head_field_al
     // Records have a natural alignment when used as a field, and their size is
     // a multiple of this alignment value. For all other types, the natural alignment
     // is their size.
-    const field_natural_alignment_bits: u64 = bits_per_byte * field.qt.alignof(t.comp);
+    const field_natural_alignment_bits: u64 = bits_per_byte * t.zigNaturalAlignOfField(field.qt);
     const rem_bits = field_offset_bits % field_natural_alignment_bits;
 
     // If there's a remainder, then the alignment is smaller than the field's
@@ -1480,34 +1568,32 @@ fn alignmentForField(t: *Translator, record_decl: aro.Type.Record, head_field_al
     // For example, a float field (4 bytes wide) with a 4 byte offset is positioned to have natural
     // alignment, but if the parent pointer alignment is 2, then the actual alignment of the
     // float is 2.
-    const field_natural_alignment: u64 = field_natural_alignment_bits / bits_per_byte;
-    const offset_alignment = field_offset_bits / bits_per_byte;
+    const field_natural_alignment: u64 = @divExact(field_natural_alignment_bits, bits_per_byte);
+    const offset_bytes = @divExact(field_offset_bits, bits_per_byte);
+    const offset_alignment = largestPow2Dividing(offset_bytes);
     const possible_alignment = @min(parent_ptr_alignment, offset_alignment);
     if (possible_alignment == field_natural_alignment) {
         return null;
     } else if (possible_alignment < field_natural_alignment) {
-        if (std.math.isPowerOfTwo(possible_alignment)) {
-            return possible_alignment;
-        } else {
-            return 1;
-        }
+        assert(std.math.isPowerOfTwo(possible_alignment));
+        return @intCast(possible_alignment);
     } else { // possible_alignment > field_natural_alignment
-        // Here, the field is positioned be at a higher alignment than it's natural alignment. This means we
-        // need to determine whether it's a specified alignment. We can determine that from the padding preceding
-        // the field.
-        const padding_from_prev_field: u64 = blk: {
-            if (field_offset_bits != 0) {
-                const previous_field = fields[field_index - 1];
-                break :blk (field_offset_bits - previous_field.layout.offset_bits) - previous_field.layout.size_bits;
-            } else {
-                break :blk 0;
+        // Find the minimal power-of-two alignment in [field_natural_alignment, possible_alignment]
+        // that places this field at `offset_bytes` after the previous field.
+        assert(field_index > 0);
+        const previous_field = fields[field_index - 1];
+        const prev_end_bytes = @divExact(
+            previous_field.layout.offset_bits + previous_field.layout.size_bits,
+            bits_per_byte,
+        );
+        var candidate = field_natural_alignment;
+        while (candidate <= possible_alignment) : (candidate *= 2) {
+            if (mem.alignForward(u64, prev_end_bytes, candidate) == offset_bytes) {
+                if (candidate == field_natural_alignment) return null;
+                return @intCast(candidate);
             }
-        };
-        if (padding_from_prev_field < field_natural_alignment_bits) {
-            return null;
-        } else {
-            return possible_alignment;
         }
+        return @intCast(possible_alignment);
     }
 }
 
@@ -2298,6 +2384,9 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
         .decl_ref_expr => |decl_ref| try t.transDeclRefExpr(scope, decl_ref),
         .enumeration_ref => |enum_ref| try t.transDeclRefExpr(scope, enum_ref),
         .addr_of_expr => |addr_of_expr| res: {
+            if (t.isRecordBackedVectorExpr(addr_of_expr.operand)) {
+                break :res try t.transVectorFieldAddrOf(scope, addr_of_expr, qt);
+            }
             const operand_qt = addr_of_expr.operand.qt(t.tree);
             const operand = try t.transExpr(scope, addr_of_expr.operand, .usedAs(t, operand_qt));
             break :res try ZigTag.address_of.create(t.arena, operand);
@@ -2409,7 +2498,7 @@ fn transExpr(t: *Translator, scope: *Scope, expr: Node.Index, used: ResultUsed) 
 
         .member_access_expr => |member_access| try t.transMemberAccess(scope, .normal, member_access, null, .accessor),
         .member_access_ptr_expr => |member_access| try t.transMemberAccess(scope, .ptr, member_access, null, .accessor),
-        .array_access_expr => |array_access| try t.transArrayAccess(scope, array_access, null),
+        .array_access_expr => |access| try t.transArrayAccess(scope, access, null, .accessor),
 
         .builtin_ref => unreachable,
         .builtin_call_expr => |call| return t.transBuiltinCall(scope, call, used),
@@ -2754,10 +2843,12 @@ fn transCastExpr(
             }).? else field.name.lookup(t.comp);
 
             const field_init = try t.arena.create(ast.Payload.ContainerInit.Initializer);
-            field_init.* = .{
-                .name = field_name,
-                .value = try t.transExpr(scope, cast.operand, .usedAs(t, field.qt)),
-            };
+            const val = try t.transExpr(scope, cast.operand, .usedAs(t, field.qt));
+            const init_val = if (field.qt.is(t.comp, .vector))
+                try ZigTag.bit_cast.create(t.arena, val)
+            else
+                val;
+            field_init.* = .{ .name = field_name, .value = init_val };
             break :union_cast try ZigTag.container_init.create(t.arena, .{
                 .lhs = union_type,
                 .inits = field_init[0..1],
@@ -3020,6 +3111,7 @@ fn transCommaExpr(t: *Translator, scope: *Scope, bin: Node.Binary, used: ResultU
 
 fn transAssignExpr(t: *Translator, scope: *Scope, bin: Node.Binary, used: ResultUsed) !ZigNode {
     if (try t.transVectorIndexAssign(scope, bin, used, .standard)) |node| return node;
+    if (try t.transVectorFieldAssign(scope, bin, used, .standard)) |node| return node;
 
     if (used == .unused) {
         const lhs = try t.transExpr(scope, bin.lhs, .usedAs(t, bin.qt));
@@ -3062,6 +3154,7 @@ fn transCompoundAssign(
     used: ResultUsed,
 ) !ZigNode {
     if (try t.transVectorIndexAssign(scope, assign, used, .compound)) |node| return node;
+    if (try t.transVectorFieldAssign(scope, assign, used, .compound)) |node| return node;
 
     // If the result is unused we can try using the equivalent Zig operator
     // without a block
@@ -3163,17 +3256,20 @@ fn transCompoundAssignSimple(t: *Translator, scope: *Scope, lhs_dummy_opt: ?ZigN
     return try t.createBinOpNode(op, lhs_node, casted_rhs);
 }
 
+const AssignKind = enum { standard, compound };
+
 fn transVectorIndexAssign(
     t: *Translator,
     scope: *Scope,
     bin: Node.Binary,
     used: ResultUsed,
-    kind: enum { standard, compound },
+    kind: AssignKind,
 ) TransError!?ZigNode {
     const vector_access = if (t.unparenNode(bin.lhs, .array_access_expr)) |pair| access: {
         const array_access, _ = pair;
         const vec_base = array_access.base.qt(t.tree).is(t.comp, .vector);
         if (!vec_base) return null;
+        if (t.isRecordBackedVectorExpr(array_access.base)) return null;
         if (t.tree.value_map.contains(array_access.index)) return null;
         break :access array_access;
     } else return null;
@@ -3252,6 +3348,8 @@ fn transVectorIndexAssign(
 const PtrArithOp = enum { add, sub };
 const IncDecPosition = enum { pre, post };
 const IncDecKind = enum { inc, dec };
+const MemberAccessKind = enum { normal, ptr };
+const MemberAccessMode = enum { accessor, backing };
 
 fn isVoidPtr(t: *const Translator, qt: QualType) bool {
     return qt.isPointer(t.comp) and qt.childType(t.comp).is(t.comp, .void);
@@ -3283,6 +3381,162 @@ fn createIncDecEffect(
     return t.createBinOpNode(op, ref_deref, .one_literal);
 }
 
+const VectorAccessInfo = struct {
+    is_const: bool = false,
+    is_volatile: bool = false,
+};
+
+/// Returns qualifier info if `node` roots in a record field lowered from `@Vector` (or array of
+/// `@Vector`) to `[N]Elem`, otherwise `null`.
+fn findVectorRecordFieldBase(t: *const Translator, node: Node.Index) ?VectorAccessInfo {
+    const max_depth = 1024;
+    var cur = node;
+    var quals: VectorAccessInfo = .{};
+    for (0..max_depth) |_| {
+        const cur_qt = cur.qt(t.tree);
+        quals.is_const = quals.is_const or cur_qt.@"const";
+        quals.is_volatile = quals.is_volatile or cur_qt.@"volatile";
+
+        if (t.unparenNode(cur, .array_access_expr)) |pair| {
+            var base = pair[0].base;
+            if (t.unparenNode(base, .cast)) |cast_pair| {
+                if (cast_pair[0].kind == .array_to_pointer) {
+                    base = cast_pair[0].operand;
+                }
+            }
+            cur = base;
+            continue;
+        }
+        const kind: MemberAccessKind, const access: Node.MemberAccess = blk: {
+            if (t.unparenNode(cur, .member_access_expr)) |pair| break :blk .{ .normal, pair[0] };
+            if (t.unparenNode(cur, .member_access_ptr_expr)) |pair| break :blk .{ .ptr, pair[0] };
+            return null;
+        };
+        const base_info = switch (kind) {
+            .normal => access.base.qt(t.tree),
+            .ptr => access.base.qt(t.tree).childType(t.comp),
+        };
+        quals.is_const = quals.is_const or base_info.@"const";
+        quals.is_volatile = quals.is_volatile or base_info.@"volatile";
+        const record = base_info.getRecord(t.comp) orelse return null;
+        assert(access.member_index < record.fields.len);
+        if (!t.fieldContainsVector(record.fields[access.member_index].qt)) return null;
+        return quals;
+    }
+    return null;
+}
+
+fn isRecordBackedVectorExpr(t: *const Translator, node: Node.Index) bool {
+    if (!node.qt(t.tree).is(t.comp, .vector)) return false;
+    return t.findVectorRecordFieldBase(node) != null;
+}
+
+fn transRecordBackedVectorBacking(
+    t: *Translator,
+    scope: *Scope,
+    node: Node.Index,
+) TransError!ZigNode {
+    assert(t.isRecordBackedVectorExpr(node));
+    if (t.unparenNode(node, .array_access_expr)) |pair| {
+        return t.transArrayAccess(scope, pair[0], null, .backing);
+    }
+    if (t.unparenNode(node, .member_access_expr)) |pair| {
+        return t.transMemberAccess(scope, .normal, pair[0], null, .backing);
+    }
+    if (t.unparenNode(node, .member_access_ptr_expr)) |pair| {
+        return t.transMemberAccess(scope, .ptr, pair[0], null, .backing);
+    }
+    unreachable;
+}
+
+fn transVectorFieldAddrOf(
+    t: *Translator,
+    scope: *Scope,
+    addr_of_expr: Node.Unary,
+    qt: QualType,
+) TransError!ZigNode {
+    assert(qt.isPointer(t.comp));
+    const quals = t.findVectorRecordFieldBase(addr_of_expr.operand).?;
+    const backing = try t.transRecordBackedVectorBacking(scope, addr_of_expr.operand);
+    const addr = try ZigTag.address_of.create(t.arena, backing);
+    const elem_qt = qt.childType(t.comp);
+    const elem_ty = try t.transType(scope, elem_qt, addr_of_expr.op_tok);
+    const ptr_ty = try ZigTag.c_pointer.create(t.arena, .{
+        .elem_type = elem_ty,
+        .is_const = elem_qt.@"const" or quals.is_const,
+        .is_volatile = elem_qt.@"volatile" or quals.is_volatile,
+        .is_allowzero = false,
+    });
+    const aligned = try ZigTag.align_cast.create(t.arena, addr);
+    const casted = try ZigTag.ptr_cast.create(t.arena, aligned);
+    return ZigTag.as.create(t.arena, .{ .lhs = ptr_ty, .rhs = casted });
+}
+
+fn transVectorFieldAssign(
+    t: *Translator,
+    scope: *Scope,
+    bin: Node.Binary,
+    used: ResultUsed,
+    kind: AssignKind,
+) TransError!?ZigNode {
+    if (!t.isRecordBackedVectorExpr(bin.lhs)) return null;
+    assert(bin.qt.is(t.comp, .vector));
+
+    if (kind == .standard and used == .unused) {
+        const lhs_backing = try t.transRecordBackedVectorBacking(scope, bin.lhs);
+        const rhs_val = try t.transExpr(scope, bin.rhs, .usedAs(t, bin.qt));
+        const rhs_casted = try ZigTag.bit_cast.create(t.arena, rhs_val);
+        return try t.createBinOpNode(.assign, lhs_backing, rhs_casted);
+    }
+
+    var block_scope = try Scope.Block.init(t, scope, used != .unused);
+    defer block_scope.deinit();
+
+    // Evaluate the backing lvalue once (including any subscripts or pointer dereferences) by
+    // capturing its address; this also preserves `align(1)` / `volatile` on packed records.
+    const backing = try t.transRecordBackedVectorBacking(&block_scope.base, bin.lhs);
+    const tmp_ref_name = try block_scope.reserveMangledName("tmp_ref");
+    const tmp_ref_init = try ZigTag.address_of.create(t.arena, backing);
+    try block_scope.statements.append(t.gpa, try ZigTag.var_simple.create(t.arena, .{
+        .name = tmp_ref_name,
+        .init = tmp_ref_init,
+    }));
+    const tmp_ref_ident = try ZigTag.identifier.create(t.arena, tmp_ref_name);
+    const tmp_ref_deref = try ZigTag.deref.create(t.arena, tmp_ref_ident);
+
+    const new_name = try block_scope.reserveMangledName("new");
+    const new_init = if (kind == .standard)
+        try t.transExpr(&block_scope.base, bin.rhs, .usedAs(t, bin.qt))
+    else expr: {
+        const old_dummy = t.compound_assign_dummy;
+        defer t.compound_assign_dummy = old_dummy;
+
+        const vec_ty = try t.transType(&block_scope.base, bin.qt, bin.op_tok);
+        t.compound_assign_dummy = try ZigTag.as.create(t.arena, .{
+            .lhs = vec_ty,
+            .rhs = try ZigTag.bit_cast.create(t.arena, tmp_ref_deref),
+        });
+        break :expr try t.transExpr(&block_scope.base, bin.rhs, .usedAs(t, bin.qt));
+    };
+    try block_scope.statements.append(t.gpa, try ZigTag.var_simple.create(t.arena, .{
+        .name = new_name,
+        .init = new_init,
+    }));
+    const new_ident = try ZigTag.identifier.create(t.arena, new_name);
+
+    const rhs_casted = try ZigTag.bit_cast.create(t.arena, new_ident);
+    const store = try t.createBinOpNode(.assign, tmp_ref_deref, rhs_casted);
+    try block_scope.statements.append(t.gpa, store);
+
+    if (used != .unused) {
+        const break_node = try ZigTag.break_val.create(t.arena, .{
+            .label = block_scope.label,
+            .val = try t.finishExpr(bin.qt, used, new_ident),
+        });
+        try block_scope.statements.append(t.gpa, break_node);
+    }
+    return try block_scope.complete();
+}
 fn transIncDecExpr(
     t: *Translator,
     scope: *Scope,
@@ -3495,10 +3749,10 @@ fn transPointerArithmeticSignedOp(t: *Translator, scope: *Scope, bin: Node.Binar
 fn transMemberAccess(
     t: *Translator,
     scope: *Scope,
-    kind: enum { normal, ptr },
+    kind: MemberAccessKind,
     member_access: Node.MemberAccess,
     opt_base: ?ZigNode,
-    flex_array_mode: enum { accessor, backing },
+    access_mode: MemberAccessMode,
 ) TransError!ZigNode {
     const base_info = switch (kind) {
         .normal => member_access.base.qt(t.tree),
@@ -3547,7 +3801,7 @@ fn transMemberAccess(
     if (member_access.member_index == record.fields.len - 1 or base_info.base(t.comp).type == .@"union") {
         if (field.qt.get(t.comp, .array)) |array_ty| {
             if (t.isFlexibleArrayLen(array_ty.len)) {
-                switch (flex_array_mode) {
+                switch (access_mode) {
                     .accessor => return ZigTag.call.create(t.arena, .{ .lhs = field_access, .args = &.{} }),
                     .backing => {
                         const backing_name = try std.fmt.allocPrint(t.arena, "_{s}", .{field_name});
@@ -3558,10 +3812,26 @@ fn transMemberAccess(
         }
     }
 
+    // Vector fields in extern records are stored as `[N]Elem` arrays.
+    // Convert back to `@Vector(N, Elem)` when read in accessor mode.
+    if (field.qt.is(t.comp, .vector) and access_mode == .accessor) {
+        const vec_ty = try t.transType(scope, field.qt, member_access.access_tok);
+        return ZigTag.as.create(t.arena, .{
+            .lhs = vec_ty,
+            .rhs = try ZigTag.bit_cast.create(t.arena, field_access),
+        });
+    }
+
     return field_access;
 }
 
-fn transArrayAccess(t: *Translator, scope: *Scope, array_access: Node.ArrayAccess, opt_base: ?ZigNode) TransError!ZigNode {
+fn transArrayAccess(
+    t: *Translator,
+    scope: *Scope,
+    array_access: Node.ArrayAccess,
+    opt_base: ?ZigNode,
+    access_mode: MemberAccessMode,
+) TransError!ZigNode {
     // Unwrap the base statement if it's an array decayed to a bare pointer type
     // so that we index the array itself
     const base = base: {
@@ -3571,9 +3841,13 @@ fn transArrayAccess(t: *Translator, scope: *Scope, array_access: Node.ArrayAcces
         break :base base.cast.operand;
     };
 
-    const vec_base = base.qt(t.tree).is(t.comp, .vector);
+    const vec_field_base = t.isRecordBackedVectorExpr(base);
+    const vec_base = !vec_field_base and base.qt(t.tree).is(t.comp, .vector);
 
-    const base_node = opt_base orelse try t.transExpr(scope, base, .used_non_bool);
+    const base_node = opt_base orelse if (vec_field_base)
+        try t.transRecordBackedVectorBacking(scope, base)
+    else
+        try t.transExpr(scope, base, .used_non_bool);
     const index = index: {
         if (vec_base and !t.tree.value_map.contains(array_access.index)) {
             // Runtime vector index
@@ -3620,10 +3894,25 @@ fn transArrayAccess(t: *Translator, scope: *Scope, array_access: Node.ArrayAcces
         break :index index;
     };
 
-    return ZigTag.array_access.create(t.arena, .{
+    const access_node = try ZigTag.array_access.create(t.arena, .{
         .lhs = base_node,
         .rhs = index,
     });
+
+    // Indexing into an array-of-vector record field yields `[N]Elem`; convert back to
+    // `@Vector(N, Elem)` when read in accessor mode.
+    if (access_mode == .accessor and
+        array_access.qt.is(t.comp, .vector) and
+        t.findVectorRecordFieldBase(base) != null)
+    {
+        const vec_ty = try t.transType(scope, array_access.qt, array_access.l_bracket_tok);
+        return ZigTag.as.create(t.arena, .{
+            .lhs = vec_ty,
+            .rhs = try ZigTag.bit_cast.create(t.arena, access_node),
+        });
+    }
+
+    return access_node;
 }
 
 fn transOffsetof(t: *Translator, scope: *Scope, arg: Node.Index) TransError!ZigNode {
@@ -3649,7 +3938,7 @@ fn transMemberDesignator(t: *Translator, scope: *Scope, arg: Node.Index) TransEr
         },
         .array_access_expr => |access| {
             const base = try t.transMemberDesignator(scope, access.base);
-            return t.transArrayAccess(scope, access, base);
+            return t.transArrayAccess(scope, access, base, .backing);
         },
         .member_access_expr => |access| {
             const base = try t.transMemberDesignator(scope, access.base);
@@ -4228,7 +4517,8 @@ fn transUnionInit(
     }).? else field.name.lookup(t.comp);
 
     const field_init = try t.arena.create(ast.Payload.ContainerInit.Initializer);
-    field_init.* = .{ .name = field_name, .value = try t.transInitializerExpr(scope, init_expr, field.qt) };
+    const field_val = try t.transRecordFieldInitializerExpr(scope, init_expr, field.qt);
+    field_init.* = .{ .name = field_name, .value = field_val };
     const container_init = try ZigTag.container_init.create(t.arena, .{
         .lhs = union_type,
         .inits = field_init[0..1],
@@ -4264,7 +4554,8 @@ fn transStructInit(
             .parent = struct_base.qt,
             .field = field.qt,
         }).? else field.name.lookup(t.comp);
-        init.* = .{ .name = field_name, .value = try t.transInitializerExpr(scope, field_expr, field.qt) };
+        const field_val = try t.transRecordFieldInitializerExpr(scope, field_expr, field.qt);
+        init.* = .{ .name = field_name, .value = field_val };
     }
 
     const container_init = try ZigTag.container_init.create(t.arena, .{
@@ -4272,6 +4563,88 @@ fn transStructInit(
         .inits = field_inits,
     });
     return container_init;
+}
+
+fn transVectorArrayInit(
+    t: *Translator,
+    scope: *Scope,
+    array_init: Node.ContainerInit,
+) TransError!ZigNode {
+    const item_qt = array_init.container_qt.childType(t.comp);
+    assert(t.fieldContainsVector(item_qt));
+    const item_type = try t.transRecordFieldType(scope, item_qt, array_init.l_brace_tok);
+
+    var val_list: std.ArrayList(ZigNode) = .empty;
+    defer val_list.deinit(t.gpa);
+
+    var maybe_lhs: ?ZigNode = null;
+    var i: usize = 0;
+    while (i < array_init.items.len) {
+        const rhs = switch (array_init.items[i].get(t.tree)) {
+            .array_filler_expr => |array_filler| blk: {
+                const zero_elem = try t.createHelperCallNode(.zeroes, &.{item_type});
+                const node = try ZigTag.array_filler.create(t.arena, .{
+                    .type = item_type,
+                    .filler = zero_elem,
+                    .count = @intCast(array_filler.count),
+                });
+                i += 1;
+                break :blk node;
+            },
+            else => blk: {
+                defer val_list.clearRetainingCapacity();
+                while (i < array_init.items.len) : (i += 1) {
+                    if (array_init.items[i].get(t.tree) == .array_filler_expr) break;
+                    const init_node = try t.transRecordFieldInitializerExpr(
+                        scope,
+                        array_init.items[i],
+                        item_qt,
+                    );
+                    try val_list.append(t.gpa, init_node);
+                }
+                const array_type = try ZigTag.array_type.create(t.arena, .{
+                    .elem_type = item_type,
+                    .len = val_list.items.len,
+                });
+                break :blk try ZigTag.array_init.create(t.arena, .{
+                    .cond = array_type,
+                    .cases = try t.arena.dupe(ZigNode, val_list.items),
+                });
+            },
+        };
+        maybe_lhs = if (maybe_lhs) |lhs|
+            try ZigTag.cat.create(t.arena, .{ .lhs = lhs, .rhs = rhs })
+        else
+            rhs;
+    }
+    return maybe_lhs orelse try ZigTag.container_init_dot.create(t.arena, &.{});
+}
+
+fn transRecordFieldInitializerExpr(
+    t: *Translator,
+    scope: *Scope,
+    item: Node.Index,
+    init_qt: QualType,
+) TransError!ZigNode {
+    if (t.fieldContainsVector(init_qt)) {
+        switch (item.get(t.tree)) {
+            .default_init_expr => {
+                const field_ty = try t.transRecordFieldType(scope, init_qt, item.tok(t.tree));
+                return t.createHelperCallNode(.zeroes, &.{field_ty});
+            },
+            .array_init_expr => |array_init| {
+                if (init_qt.is(t.comp, .array)) {
+                    return t.transVectorArrayInit(scope, array_init);
+                }
+            },
+            else => {},
+        }
+        if (init_qt.is(t.comp, .vector)) {
+            const val = try t.transExpr(scope, item, .usedAs(t, init_qt));
+            return ZigTag.bit_cast.create(t.arena, val);
+        }
+    }
+    return t.transInitializerExpr(scope, item, init_qt);
 }
 
 fn transInitializerExpr(
