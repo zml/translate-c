@@ -13,12 +13,12 @@ int unsigned_offset(int *p, long long i) {
 //     _ = &p;
 //     var i = arg_i;
 //     _ = &i;
-//     return p[@bitCast(@as(isize, @intCast(@as(c_int, @bitCast(@as(c_uint, @truncate(i)))))))];
+//     return p[@bitCast(@as(isize, @intCast(@as(c_int, @bitCast(i)))))];
 // }
 // pub export fn unsigned_offset(arg_p: [*c]c_int, arg_i: c_longlong) c_int {
 //     var p = arg_p;
 //     _ = &p;
 //     var i = arg_i;
 //     _ = &i;
-//     return p[@intCast(@as(c_ulonglong, @bitCast(@as(c_longlong, i))))];
+//     return p[@intCast(@as(c_ulonglong, @bitCast(i)))];
 // }

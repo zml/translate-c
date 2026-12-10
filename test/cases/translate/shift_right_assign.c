@@ -19,6 +19,6 @@ int log2(unsigned a, int b) {
 //     while (a > @as(c_uint, 0)) {
 //         a >>= @intCast(@as(c_uint, 1));
 //     }
-//     a >>= @intCast(@as(c_uint, @bitCast(@as(c_int, b))));
+//     a >>= @intCast(@as(c_uint, @bitCast(b)));
 //     return i;
 // }

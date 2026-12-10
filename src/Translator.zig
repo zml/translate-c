@@ -2711,20 +2711,36 @@ fn transCastExpr(
     return t.finishExpr(dest_qt, used, as);
 }
 
-fn transIntCast(t: *Translator, operand: ZigNode, src_qt: QualType, dest_qt: QualType) !ZigNode {
-    const src_dest_order = src_qt.intRankOrder(dest_qt, t.comp);
-    const different_sign = t.signedness(src_qt) != t.signedness(dest_qt);
-    const needs_bitcast = different_sign and !(t.signedness(src_qt) == .unsigned and src_dest_order == .lt);
+fn transIntCast(
+    t: *Translator,
+    operand: ZigNode,
+    src_qt: QualType,
+    dest_qt: QualType,
+) TypeError!ZigNode {
+    // Compare exact bit widths rather than C integer rank; e.g. on LP64, `unsigned long` and
+    // `long long` have different ranks but both are 64-bit, so casting between them needs a
+    // `@bitCast` with no widening `@as`. Note: `_BitInt` is rejected by `transType`, so
+    // `bitSizeof` equals the semantic integer bit width here.
+    const src_bits = src_qt.bitSizeof(t.comp);
+    const dest_bits = dest_qt.bitSizeof(t.comp);
+    assert(src_bits > 0);
+    assert(dest_bits > 0);
+
+    const src_sign = t.signedness(src_qt).?;
+    const dest_sign = t.signedness(dest_qt).?;
+    const src_dest_order = std.math.order(src_bits, dest_bits);
+    const different_sign = src_sign != dest_sign;
+    const needs_bitcast = different_sign and !(src_sign == .unsigned and src_dest_order == .lt);
 
     var casted = operand;
     if (src_dest_order == .gt) {
-        // No C type is smaller than the 1 bit from @intFromBool
+        // No C type is smaller than the 1 bit from `@intFromBool`.
         casted = try ZigTag.truncate.create(t.arena, casted);
     }
     if (needs_bitcast) {
         if (src_dest_order != .eq) {
             casted = try ZigTag.as.create(t.arena, .{
-                .lhs = try t.transTypeIntWidthOf(dest_qt, t.signedness(src_qt) == .signed),
+                .lhs = try t.transTypeIntWidthOf(dest_qt, src_sign == .signed),
                 .rhs = casted,
             });
         }
