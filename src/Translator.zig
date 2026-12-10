@@ -3426,10 +3426,7 @@ fn transType(t: *Translator, scope: *Scope, qt: QualType, source_loc: TokenIndex
                 .elem_type = elem_type,
                 .is_allowzero = false,
             };
-            if (is_fn_proto or
-                t.typeIsOpaque(child_qt) or
-                t.typeWasDemotedToOpaque(child_qt))
-            {
+            if (t.childNeedsOptionalSinglePtr(child_qt)) {
                 const ptr = try ZigTag.single_pointer.create(t.arena, ptr_info);
                 return ZigTag.optional_type.create(t.arena, ptr);
             }
@@ -5800,10 +5797,37 @@ fn transDeclRefExpr(t: *Translator, scope: *Scope, decl_ref: Node.DeclRef) Trans
     return ref_expr;
 }
 
+fn childNeedsOptionalSinglePtr(t: *const Translator, child_qt: QualType) bool {
+    return child_qt.is(t.comp, .func) or
+        t.typeIsOpaque(child_qt) or
+        t.typeWasDemotedToOpaque(child_qt);
+}
+
+fn isOptionalSinglePtr(t: *const Translator, qt: QualType) bool {
+    const ptr_ty = qt.get(t.comp, .pointer) orelse return false;
+    return t.childNeedsOptionalSinglePtr(ptr_ty.child);
+}
+
 fn transBinExpr(t: *Translator, scope: *Scope, bin: Node.Binary, op_id: ZigTag) TransError!ZigNode {
+    const lhs_qt = bin.lhs.qt(t.tree);
+    const rhs_qt = bin.rhs.qt(t.tree);
+    const is_rel = switch (op_id) {
+        .less_than, .less_than_equal, .greater_than, .greater_than_equal => true,
+        else => false,
+    };
+    if (is_rel and (t.isOptionalSinglePtr(lhs_qt) or t.isOptionalSinglePtr(rhs_qt))) {
+        assert(lhs_qt.isPointer(t.comp) or rhs_qt.isPointer(t.comp));
+        // Zig forbids relational operators on optional single-item pointers (`?*anyopaque`,
+        // `?*Opaque`, `?*const fn(...)`). Compare pointer addresses via `@intFromPtr`.
+        var lhs = try t.transPointerCastExpr(scope, bin.lhs);
+        var rhs = try t.transPointerCastExpr(scope, bin.rhs);
+        if (lhs_qt.isPointer(t.comp)) lhs = try ZigTag.int_from_ptr.create(t.arena, lhs);
+        if (rhs_qt.isPointer(t.comp)) rhs = try ZigTag.int_from_ptr.create(t.arena, rhs);
+        return t.createBinOpNode(op_id, lhs, rhs);
+    }
+
     const lhs = try t.transExpr(scope, bin.lhs, .used_non_bool);
     const rhs = try t.transExpr(scope, bin.rhs, .used_non_bool);
-
     return t.createBinOpNode(op_id, lhs, rhs);
 }
 
